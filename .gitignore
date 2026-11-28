@@ -1,0 +1,13 @@
+/build/
+/local/
+*.app
+*.crc
+*.tszip
+*.img
+*.vhd
+*.vhdx
+*.qcow2
+*.zip
+CurrentConfig.xml
+.env
+.env.*

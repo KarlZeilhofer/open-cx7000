@@ -1,0 +1,21 @@
+// Match the register preservation and data relocation of the verified PLC entry.
+asm(
+    ".syntax unified\n"
+    ".thumb\n"
+    ".section .text.plc_entry, \"ax\", %progbits\n"
+    ".global cx7000_plc_entry\n"
+    ".thumb_func\n"
+    "cx7000_plc_entry:\n"
+    "orr.w lr, lr, #1\n"
+    "push.w {r0-r3, r12, lr}\n"
+    ".global cx7000_data_load\n"
+    "cx7000_data_load:\n"
+    "ldr.w r0, [pc, #0x198]\n"
+    "bl cx7000_sketch_cycle\n"
+    "pop.w {r0-r3, r12, pc}\n"
+    ".section .plc_data_pointer, \"a\", %progbits\n"
+    ".balign 4\n"
+    ".global cx7000_data_pointer\n"
+    "cx7000_data_pointer:\n"
+    ".word 0x0005e6a4\n"
+);
