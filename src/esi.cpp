@@ -1,4 +1,5 @@
 #include "cx7000/gateway.hpp"
+#include "cx7000/native_profile.hpp"
 
 #include <tinyxml2.h>
 
@@ -54,7 +55,13 @@ std::optional<Type> data_type(std::string_view type, unsigned bits)
     if (auto it = types.find(type); it != types.end()) {
         if (bits == 1 && it->second == Type::boolean) return it->second;
         if (bits == 8 && (it->second == Type::i8 || it->second == Type::u8)) return it->second;
-        if (it->second != Type::boolean && bits == register_width(it->second) * 16) return it->second;
+        if ((it->second == Type::f32 || it->second == Type::f64) && bits == register_width(it->second) * 16) return it->second;
+        if (bits && (((it->second == Type::i8 || it->second == Type::u8) && bits <= 8) || ((it->second == Type::i16 || it->second == Type::u16) && bits <= 16)
+            || ((it->second == Type::i32 || it->second == Type::u32) && bits <= 32) || ((it->second == Type::i64 || it->second == Type::u64) && bits <= 64))) return it->second;
+    }
+    if ((type.starts_with("BIT") || type.empty()) && bits && bits <= 64) {
+        if (bits == 1) return Type::boolean;
+        return bits <= 8 ? Type::u8 : bits <= 16 ? Type::u16 : bits <= 32 ? Type::u32 : Type::u64;
     }
     return {};
 }
@@ -109,6 +116,22 @@ std::vector<Channel> catalog_channels(Bus& bus, const std::filesystem::path& cat
     auto channels = onboard_channels();
     if (bus.configured.empty()) return channels;
     if (catalog.empty()) throw std::runtime_error("Supply an ESI directory to resolve the detected terminals");
+    if (std::any_of(bus.configured.begin(), bus.configured.end(), [](const Terminal& terminal) {
+        return !terminal.pdo_assignment.empty() || !terminal.dc_mode.empty();
+    })) {
+        std::vector<Identity> identities;
+        std::vector<NativeProfileOptions> options;
+        for (const auto& terminal : bus.configured) {
+            identities.push_back(terminal.identity);
+            NativeProfileOptions option;
+            option.pdo_assignment = terminal.pdo_assignment;
+            option.dc_mode = terminal.dc_mode;
+            options.push_back(std::move(option));
+        }
+        const auto profiles = load_native_profiles(catalog, identities, options);
+        for (std::size_t i = 0; i < profiles.size(); ++i) bus.configured[i].model = profiles[i].model;
+        return native_profile_channels(profiles);
+    }
     std::set<Identity> unresolved;
     for (const auto& terminal : bus.configured) unresolved.insert(terminal.identity);
     std::vector<std::filesystem::path> entries;

@@ -9,6 +9,8 @@ template<class T, bool Writable>
 struct IoChannel {
     std::uint32_t slot;
     std::uint16_t modbus_address;
+    std::uint32_t bit_offset{UINT32_MAX};
+    std::uint16_t bit_count{std::is_same_v<T, bool> ? 1 : sizeof(T) * 8};
 };
 
 struct SketchImage {

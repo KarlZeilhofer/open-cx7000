@@ -24,6 +24,58 @@ Beckhoff-AdsLib. Für Offline-Builds kann man mit
 verwenden. Python und Windows sind für den Build des Linux-Werkzeugs
 überflüssig.
 
+## Erster Start im Simulator
+
+Den Server mit `./build/open-cx7000 serve` starten.
+
+1. `http://127.0.0.1:8080` öffnen und unter **Devices** den
+   **CX7000 Simulator** auswählen. Er hat acht digitale Eingänge,
+   vier digitale Ausgänge und eine Rückführung von O1 auf I1.
+   Mit `serve --simulate` ist der Simulator bereits ausgewählt.
+2. Unter **Channel names and Modbus addresses** beispielsweise I1 in
+   **Rückführung** umbenennen. Namen dürfen bis zu 256 Unicode-Zeichen
+   enthalten.
+3. Ein Watchdog-Intervall zwischen **100** und **86400000 ms** wählen.
+   **Activate** startet das simulierte Prozessabbild.
+4. Bei O1 **Override** drücken und danach **ON** wählen. Unter **Live values** zeigt
+   I1 innerhalb einer Sekunde **ON** an. Die Frontansicht zeigt
+   gleichzeitig die LEDs von O1 und I1.
+5. **Disconnect simulated link** unterbricht das Senden des
+   Ausgangsbildes. Sobald der Watchdog abläuft, gehen beide LEDs aus.
+   **Reconnect simulated link** sendet wieder das aktuelle Bild.
+   Ein weiterer Klick auf **Override** gibt O1 frei. Die
+   Vorgabewerte sind dann ausgegraut.
+6. Über die drei Export-Schaltflächen die Konfiguration herunterladen.
+   Der JSON-Export ist eingerückt und bleibt maschinenlesbar.
+
+Der Modbus-TCP-Server ist standardmäßig auf `127.0.0.1:1502` mit Unit
+ID 1 erreichbar. FC 05 schaltet Coil 0 (O1) ein. FC 02 liest Discrete
+Input 0 (I1). Ein einzelner Modbus-Schreibbefehl verfällt nach dem
+eingestellten Timeout. Ein Override bleibt bis zur Freigabe aktiv.
+Nach der Freigabe gilt der letzte noch frische Modbus-Wert. Liegt kein
+frischer Wert vor, gilt der Ausgangswert null. Übertragung und
+Controller-Watchdog sind getrennte Aufgaben.
+
+Die schematische Frontansicht zeigt alle 16 Klemmen, Versorgung,
+Ethernet und USB sowie den microSD-Steckplatz unter der Abdeckung.
+Der gezeichnete Draht verbindet O1 an Klemme 7 mit I1 an Klemme 2.
+LEDs und Live-Werte aktualisieren sich auf derselben Seite.
+[Beckhoff, Aufbau](https://infosys.beckhoff.com/content/1033/cx7000/9743231499.html)
+· [E-Bus-Anzeigen](https://infosys.beckhoff.com/content/1031/cx7000/9948411659.html)
+
+| Funktion | Bereich | Zugriffe |
+| --- | --- | --- |
+| Digitaler Eingang | Discrete Input | FC 02 |
+| Digitaler Ausgang | Coil | FC 01, FC 05, FC 15 |
+| Numerischer Eingang | Input Register | FC 04 |
+| Numerischer Ausgang | Holding Register | FC 03, FC 06, FC 16 |
+
+Adressen beginnen bei null. Die Wörter eines Mehrwortwerts werden vom
+höchstwertigen zum niedrigstwertigen übertragen. Jedes Wort verwendet
+die Modbus-Byte-Reihenfolge. Acht-Bit-Werte liegen im unteren Byte.
+Schreibzugriffe müssen sämtliche Wörter des Zielwerts gemeinsam liefern.
+Die vollständige Zuordnung steht im JSON-Export.
+
 ## Minimalaufbau mit einem echten CX7000
 
 1. Den CX7000 mit 24 V DC versorgen. Die Anschlüsse für CPU (`Us`) und
@@ -42,8 +94,8 @@ verwenden. Python und Windows sind für den Build des Linux-Werkzeugs
    Controller-Passwort im Terminal ab. Das Kennwort bleibt außerhalb
    des Exports.
 5. `./build/open-cx7000 serve` starten. Im Browser
-   `http://127.0.0.1:8080` öffnen und **Find controllers**,
-   dann **Scan E-bus** wählen. Bei einem vorhandenen Master liest der
+   `http://127.0.0.1:8080` öffnen und **Scan for devices** anklicken.
+   Beim gewünschten LAN-Gerät **Scan E-bus** wählen. Bei einem vorhandenen Master liest der
    Scanner die physisch erreichbaren EtherCAT-Identitäten. Ein
    nicht antwortender Master ergibt **unavailable** statt einer
    vermeintlich bestätigten Zahl. Die Vorschau zeigt das digitale
@@ -57,9 +109,65 @@ verwenden. Python und Windows sind für den Build des Linux-Werkzeugs
 
 Die Linux-Standardports 8080 und 1502 brauchen kein Root. Mit
 `--web-address`, `--modbus-address`, `--http-port` und `--modbus-port`
-lassen sich die Listener anpassen. Modbus TCP hat hier keine
+lassen sich die Listener beim Start anpassen. **Modbus TCP → TCP port**
+ändert in der WebUI den Port für den laufenden Server. Ein erfolgreicher
+Wechsel trennt die bestehenden Modbus-Verbindungen. JSON- und
+Markdown-Export zeigen den tatsächlich verwendeten Port. Für einen
+festen Startwert dient `--modbus-port`.
+
+Die Geräteliste zeigt Name, IPv4-Adresse und AMS Net ID. Jeder
+Server verwaltet jeweils ein ausgewähltes Gerät. Modbus TCP hat hier keine
 Authentifizierung. Den Modbus-Port nur für die vorgesehenen
 Steuerrechner im Anlagennetz zugänglich machen.
+
+### I/O-SPS im Browser kompilieren und hochladen
+
+Für den ARM-Build zusätzlich die Linux-Crosscompiler installieren:
+
+```sh
+sudo apt install gcc-arm-none-eabi libstdc++-arm-none-eabi-dev libnewlib-dev
+./build/open-cx7000 serve --esi /pfad/zum/esi-katalog --projects ~/cx7000-projects/controller
+```
+
+Nach **Scan for devices → Scan E-bus** zeigt **I/O-SPS kompilieren**
+die aus dem Scan ermittelte Kanalzahl. Der Button erzeugt die typisierten
+SPS-Verknüpfungen, kompiliert den ARM-C++-Empfänger mit Watchdog und
+packt die Bootanwendung. **Upload** sichert den Controller, überträgt
+Anwendung und Konfiguration und prüft PLC RUN, E-Bus OP sowie die
+Quittung für ein Ausgangsbild mit Nullwerten. Danach startet **Activate**
+den Modbus-/WebUI-Betrieb. Compile und Upload zeigen ihren Fortschritt
+ohne Neuladen der Seite.
+
+Der Compiler erzeugt ein variables Prozessabbild mit bis zu 64 KiB je
+Richtung. BOOL, vorzeichenbehaftete und vorzeichenlose Ganzzahlen sowie
+`float` und `double` werden anhand der PDO-Breite zugeordnet. Für den
+Aufbau CX7000 + EL1004 + EL2008 + EL1862 + EL2872 entstehen einschließlich
+Onboard-I/Os **28 DI und 28 DO**. Identität und Revision müssen exakt im
+ESI-Katalog vorliegen. Native Startbefehle, PDO-Zuordnung und Kopierregeln
+werden unter Linux erzeugt. Unter **PDO-Auswahl** kann der Anwender andere
+vom ESI angebotene PDOs wählen; ungültige Kombinationen werden abgewiesen.
+Das erweitert die Softwareunterstützung; neue Klemmtypen und Betriebsarten
+benötigen weiterhin eine Prüfung am realen Aufbau. Die Größenangabe ist
+die Grenze der Software-ABI, kein zugesicherter EtherCAT-Durchsatz.
+
+Die generische Konfiguration unterstützt skalare PDOs mit konkreten
+ESI-Angaben zu SyncManagern/FMMUs und Standard-CoE/FoE. Änderungen der
+PDO-Zuordnung benötigen die entsprechende CoE-Fähigkeit der Klemme;
+feste Zuordnungen erscheinen schreibgeschützt. Unbekannte Datentyp-Aliase,
+zusammengesetzte Datentypen, andere Mailboxprotokolle und herstellerspezifisch
+dynamische oder Oversampling-PDOs werden ausdrücklich abgewiesen.
+Die Plattformkonfiguration ist auf lineare E-Bus-Stränge (KK) und
+auflösbare Standard-DC-Einstellungen mit `OSFac=1` begrenzt. Ein einzelnes
+Klemmenfenster muss in einen nativen Ethernet-Frame passen; die nativen
+Framepuffer teilen sich höchstens 64 KiB. Nicht unterstützte Einstellungen
+werden vor dem Upload abgewiesen.
+
+Ein geänderter Scan, Kanalname, Watchdog oder Modbus-Port verlangt einen
+neuen Build. Beim Upload werden außerdem die gespeicherte Referenz und
+das Kompilat erneut geprüft. Projektdateien und Sicherungen bleiben im
+privaten Projektordner; ohne `--projects` liegt er unter
+`~/.local/share/open-cx7000`. Python, Windows und TwinCAT XAE werden
+für diesen Ablauf nicht aufgerufen.
 
 [Versorgung und Anschlüsse am CX7000](https://infosys.beckhoff.com/content/1033/cx7000/9743561483.html)
 · [Multifunktions-I/Os](https://infosys.beckhoff.com/content/1033/cx7000/981352551510374264587.html)
@@ -69,49 +177,16 @@ Steuerrechner im Anlagennetz zugänglich machen.
 
 - Bei getrennten VLANs oder blockiertem UDP-Broadcast die IP aus der
   DHCP-Liste verwenden und bei **IPv4 (optional)** eintragen.
+- Die AMS Net ID ist die Adresse des Geräts innerhalb von Beckhoff ADS.
+  Die Gerätesuche ermittelt sie automatisch aus der Antwort des CX7000.
+  `0x745` bedeutet, dass eine ADS-Abfrage keine rechtzeitige Antwort
+  erhalten hat. [Beckhoff ADS-Fehlercodes](https://infosys.beckhoff.com/content/1033/tcplclib_tc2_system/374277003.html)
 - Wenn die Suche klappt, der Scan aber einen ADS-Fehler zeigt, die
   Route aus Schritt 4 prüfen. Die erfolgreiche Suche bestätigt nur,
   dass der Controller auf UDP-Discovery antwortet.
 - Wenn das Gerät auch mit vorgegebener IP fehlt, zuerst den
   Ethernet-Link und die IP-Zuordnung prüfen. Beim Loopback außerdem
   die separate I/O-Versorgung `Up` kontrollieren.
-
-## Optional ohne Hardware ausprobieren
-
-Den Simulator mit `./build/open-cx7000 serve --simulate` starten.
-
-1. `http://127.0.0.1:8080` öffnen. Der Simulator hat acht digitale
-   Eingänge, vier digitale Ausgänge und eine Rückführung von O1 auf I1.
-2. Unter **Channel names and Modbus addresses** beispielsweise I1 in
-   **Rückführung** umbenennen. Namen dürfen bis zu 256 Unicode-Zeichen
-   enthalten.
-3. Ein Watchdog-Intervall zwischen **100** und **86400000 ms** wählen.
-   **Activate** startet das simulierte Prozessabbild.
-4. Bei O1 **ON** und **Override** wählen. Unter **Live values** zeigt
-   I1 innerhalb einer Sekunde **ON** an. Mit **Release override** lässt
-   sich der Schalter wieder freigeben.
-5. Über die drei Export-Schaltflächen die Konfiguration herunterladen.
-
-Der Modbus-TCP-Server ist standardmäßig auf `127.0.0.1:1502` mit Unit
-ID 1 erreichbar. FC 05 schaltet Coil 0 (O1) ein. FC 02 liest Discrete
-Input 0 (I1). Ein einzelner Modbus-Schreibbefehl verfällt nach dem
-eingestellten Timeout. Ein Override bleibt bis zur Freigabe aktiv.
-Nach der Freigabe gilt der letzte noch frische Modbus-Wert. Liegt kein
-frischer Wert vor, gilt der Ausgangswert null. Übertragung und
-Controller-Watchdog sind getrennte Aufgaben.
-
-| Funktion | Bereich | Zugriffe |
-| --- | --- | --- |
-| Digitaler Eingang | Discrete Input | FC 02 |
-| Digitaler Ausgang | Coil | FC 01, FC 05, FC 15 |
-| Numerischer Eingang | Input Register | FC 04 |
-| Numerischer Ausgang | Holding Register | FC 03, FC 06, FC 16 |
-
-Adressen beginnen bei null. Die Wörter eines Mehrwortwerts werden vom
-höchstwertigen zum niedrigstwertigen übertragen. Jedes Wort verwendet
-die Modbus-Byte-Reihenfolge. Acht-Bit-Werte liegen im unteren Byte.
-Schreibzugriffe müssen sämtliche Wörter des Zielwerts gemeinsam liefern.
-Die vollständige Zuordnung steht im JSON-Export.
 
 ## Ein Ordner pro Aufbau
 
@@ -135,6 +210,29 @@ drei Dateien aus derselben Vorschau neu exportieren.
 
 ## Eigenständiges SPS-Programm
 
+Eigene Arduino-ähnliche C++-Programme lassen sich unter Linux kompilieren
+und als eigenständige Anwendung auf den CX7000 laden. Dazu zusätzlich
+die Cortex-M7-Toolchain installieren:
+
+```sh
+sudo apt install gcc-arm-none-eabi libstdc++-arm-none-eabi-dev libnewlib-dev
+```
+
+Im WebUI nach dem Hardware-Scan den Quelltext im Sketch-Editor schreiben
+oder über **C++-Datei laden** eine `.cpp`- oder `.ino`-Datei übernehmen.
+**Sketch kompilieren** zeigt Code-, Daten-, BSS- und Modulgröße.
+**Upload** sichert den bisherigen Stand, lädt den Sketch und prüft seine
+Kennung, den Zykluszähler und den E-Bus. Der Sketch läuft danach auf
+dem Controller, auch wenn Linux oder der Browser nicht mehr verbunden ist.
+Eine Quelltextänderung verlangt vor dem nächsten Upload einen neuen Build.
+
+**Sketch stoppen** pausiert das Programm und setzt seine Ausgänge auf
+null. **Sketch starten** setzt es mit den erhaltenen Variablen fort.
+Das Deaktivieren des Live-Monitors beendet nur die Beobachtung; zum
+Pausieren des Programms dient ausdrücklich **Sketch stoppen**. Modbus
+und WebUI-Overrides schreiben im Sketch-Modus keine konkurrierenden
+Ausgangswerte.
+
 Die WebUI exportiert drei Dateien derselben Vorschau.
 
 | Datei | Verwendung |
@@ -143,32 +241,94 @@ Die WebUI exportiert drei Dateien derselben Vorschau.
 | `cx7000_io.hpp` | Typisierte Pin-Konstanten für eigene C++-Quellen |
 | `IO.md` | Lesbare Zuordnung vom Kanalnamen zum C++-Pin und zur Modbus-Adresse, mit Rohwertbereich und Signalbeschreibung |
 
-Der Header verwendet die Schnittstelle in `include/cx7000/sketch.hpp`.
-Ein Programm implementiert Arduino-ähnliche Methoden `setup()` und
-`loop()`. Der Adapter ruft `setup()` einmal beim Start und `loop()`
-zyklisch auf. `millis()` liefert die Zeit modulo 2³² in Millisekunden.
+Für eigene Programme liefern `Arduino.h` beziehungsweise
+`cx7000/arduino.hpp` die freien Funktionen `millis()`, `digitalRead()`,
+`digitalWrite()` und `pinMode()`. Ein Programm implementiert `setup()`
+und `loop()`. Die Runtime initialisiert globale und statische Daten,
+nullt BSS, ruft globale C++-Konstruktoren und danach einmal `setup()`
+auf. Anschließend wird `loop()` zyklisch aufgerufen. `pinMode()` prüft
+die im I/O-Projekt festgelegte Richtung; es ändert keine Hardware-Multiplexer.
+`millis()` liefert die Zeit modulo 2³² in Millisekunden.
 Ein Zeitabstand wie `millis() - letzterWechsel >= 500` bleibt beim
 Überlauf korrekt.
 
 ```cpp
+#include <Arduino.h>
+#include "cx7000_io.hpp"
+using namespace cx7000::io;
+
+unsigned long letzterWechsel = 0;
+
+void setup()
+{
+    pinMode(digital_outputs[0], OUTPUT);
+    digitalWrite(digital_outputs[0], LOW);
+}
+
 void loop()
 {
-    digitalWrite(cx7000::io::io_O1, digitalRead(cx7000::io::io_I1));
+    if (millis() - letzterWechsel >= 500) {
+        letzterWechsel = millis();
+        digitalWrite(digital_outputs[0], !digitalRead(digital_outputs[0]));
+    }
 }
 ```
 
-Numerische Kanäle verwenden `analogRead(pin)` und bei Ausgängen
-`analogWrite(pin, wert)`. Der C++-Typ folgt dem PDO. Es gibt keine
+`digital_inputs` und `digital_outputs` enthalten die typisierten Pins
+des Scans. Die benannten Pins stehen ebenfalls im exportierten Header
+und in `IO.md`. Die Eingabe wird als C++20 kompiliert; Hilfsfunktionen
+müssen vor ihrer Verwendung deklariert sein. Eine automatische
+Arduino-IDE-Prototypenerzeugung findet nicht statt.
+
+Programme dürfen globale Variablen, initialisierte Arrays, BSS,
+Klassenkonstruktoren, lokale statische Variablen, Hilfsfunktionen und
+Funktionszeiger verwenden. Integer-, 64-Bit- und Gleitkommaberechnungen
+werden mit der Cortex-M7-Toolchain gebaut. Der Modulbereich umfasst
+höchstens **960 KiB insgesamt**, einschließlich Code, Daten, BSS,
+der unveränderten Kopie der Initialdaten und Relokationsmetadaten.
+Der bisherige 424-Byte-MAIN-Block enthält nur noch den Einsprung in
+dieses größere Modul.
+
+Die Umgebung ist freestanding: Ausnahmen, RTTI sowie Betriebssystem-
+und beliebige Arduino-Boardbibliotheken werden nicht mitgeliefert.
+`loop()` muss zügig zurückkehren; Zeitabläufe sollten `millis()` nutzen.
+Start/Stopp wird zwischen den Zyklusaufrufen ausgewertet. Ein unabhängiges
+Abbrechen einer Endlosschleife ist noch nicht nachgewiesen. Der
+Netzwerk-Watchdog des I/O-Empfängers gehört zum I/O-Modus; ein autonomer
+Sketch hängt nicht vom Empfang solcher Telegramme ab.
+
+Eigene Programme verwenden numerische Kanäle mit `analogRead(pin)` und
+`analogWrite(pin, wert)`. Bei numerischen Exporten folgt der C++-Typ
+dem PDO. Es gibt keine
 globale 0–1023-Skala. Für einen EL3208-0010 im dokumentierten
 Pt1000-Standardmodus entspricht beispielsweise ein Rohwert von
 `2350` genau `23,50 °C`. Ein anderer CoE-Modus kann dieselben
 Bits als Widerstandswert interpretieren.
 
+Die WebUI zeigt veröffentlichte Programmvariablen, Logmeldungen und
+Zyklusdiagnosen. `CX_EXPORT(variable)` erlaubt typisierte Diagnosezugriffe,
+`CX_EXPORT_READONLY(variable)` schützt Werte vor Änderungen.
+Retain-API, Startreihenfolge und die noch offene physische NOVRAM-Prüfung
+stehen in [Runtime-API](docs/runtime-api.md) und
+[NOVRAM-Audit](docs/native-retain-audit.md). SD-Dateifunktionen gehören
+nicht zum Umfang. Ein unabhängiger CPU-Watchdog ist experimentell und
+standardmäßig gesperrt; seine sichere Wiederaufnahme ist am Gerät offen.
+
+Gespeicherte Referenzen lassen sich vollständig offline unter Linux bauen:
+
+```sh
+./build/open-cx7000 sketch-build REFERENZ_ORDNER config.json programm.cpp PROJEKT_ORDNER --esi ESI_ORDNER
+# I/O-Empfänger statt eigenem Programm: programm.cpp durch - ersetzen.
+```
+
+Der Referenzordner enthält `Port_851.app`, `Port_851.crc`,
+`CurrentConfig.xml` und `Port_851.autostart`. Die WebUI verlangt vor dem
+Upload einen aktuellen Online-Scan und einen dazu passenden Build.
+
 Die Aufgaben für Mensch oder KI lassen sich mit `IO.md`,
 `cx7000_io.hpp` und dem Zeit- und Funktionsziel beschreiben.
-Der Export ändert die Firmware auf dem Controller nicht. Der
-[geplante Ablauf zur Aktivierung und zum Einspielen](docs/workflow.md)
-beschreibt den nächsten Schritt.
+Der Export allein ändert die Anwendung auf dem Controller nicht.
+Den Build-, Upload- und Prüfablauf beschreibt [Benutzerablauf](docs/workflow.md#als-eigenständige-sps).
 
 [EL3208-0010, technische Daten](https://infosys.beckhoff.com/content/1031/el32xx/10190835595.html)
 
@@ -184,9 +344,37 @@ beschreibt den nächsten Schritt.
   O1 → I1 über ADS gelesen. Sieben aufeinanderfolgende Intervalle
   im Zeitmaß des Controllers betrugen jeweils 500 ms. Danach wurde
   die bisherige Anwendung wiederhergestellt.
-- Der allgemeine Hardware-Compiler, die Aktivierung aus der WebUI und
-  der einstellbare Geräte-Watchdog mit 50-ms-Bildübertragung sind
-  weiterhin in Arbeit.
+- Der Linux-ADS-Sender und der ARM-Watchdog wurden am selben Prüfgerät
+  mit O1 → I1 geprüft. Beim eingestellten Watchdog von 500 ms wurde
+  der Low-Pegel 543 ms nach dem letzten Sendeaufruf beobachtet.
+- **Activate** verbindet die WebUI bei installiertem ARM-Empfänger
+  mit den verknüpften Kanälen. Auf Hardware wurden Modbus-Schreiben
+  und -Lesen über O1 → I1 sowie der WebUI-Override verifiziert.
+  Die CLI kann passende Bootpaare sichern, installieren und wiederherstellen.
+  Dieser Ablauf wurde mit dem Empfänger am CX7000 geprüft: O1 → I1
+  schaltete, der 500-ms-Watchdog wurde nach 545 ms als AUS gelesen,
+  und anschließend wurden alle ursprünglichen Bootdateien bytegenau
+  wiederhergestellt und RUN bestätigt.
+  Die WebUI kann aus dem Scan eine digitale I/O-SPS kompilieren und
+  hochladen. Dabei werden passende native EtherCAT-Startprofile
+  weiterverwendet; das Erzeugen beliebiger neuer Startprofile steht aus.
+  Für CX7000 + EL1004 + EL2008 + EL1862 + EL2872 wurden alle 56
+  Kanäle zugeordnet. Die 16 Rückführungen EL2872 → EL1862, Modbus,
+  Override und Watchdog wurden am Gerät geprüft. Die Abschaltung
+  wurde 558 ms nach Beginn des letzten Sendeaufrufs bei 500 ms
+  konfiguriertem Watchdog gelesen.
+  [Bootpaar installieren](docs/workflow.md#bootpaar-sichern-installieren-und-wiederherstellen)
+  · [ARM-Empfänger und Datenformat](docs/workflow.md#arm-empfänger-prüfen)
+- Ein größeres natives Sketch-Modul mit initialisierten globalen Daten,
+  BSS, Konstruktor und Funktionszeiger lief auf dem CX7000. Es schaltete
+  die EL2872→EL1862-Rückführung eigenständig; Pause, Fortsetzung und
+  fortlaufender Zykluszähler wurden geprüft. Die große Variante von
+  `examples/custom/ring_sequencer.cpp` mit 166.552 Byte Modulgröße,
+  einem initialisierten Array von 64 KiB und einem BSS-Array von 32 KiB
+  besteht die QEMU-Prüfungen und lief auf dem CX7000. Alle 16
+  EL2872→EL1862-Schritte, eigenständiger Betrieb über vier Sekunden,
+  Pause/Fortsetzung und erneuter Lauf nach Controller-Reset wurden
+  bestätigt. Danach wurde der vorherige Stand bytegenau wiederhergestellt.
 
 ## Lizenz
 

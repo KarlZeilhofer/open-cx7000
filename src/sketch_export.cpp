@@ -1,6 +1,8 @@
 #include "cx7000/gateway.hpp"
+#include "cx7000/process_image.hpp"
 
 #include <array>
+#include <algorithm>
 #include <set>
 
 namespace cx7000 {
@@ -69,6 +71,18 @@ std::string_view raw_range(Type type)
     return ranges.at(static_cast<unsigned>(type));
 }
 
+std::string raw_range(const Channel& channel)
+{
+    const unsigned width = channel.type == Type::boolean ? 1 : (channel.type == Type::i8 || channel.type == Type::u8) ? 8 : register_width(channel.type) * 16;
+    if (!channel.bit_length || channel.bit_length >= width || channel.type == Type::f32 || channel.type == Type::f64) return std::string(raw_range(channel.type));
+    const bool signed_integer = channel.type == Type::i8 || channel.type == Type::i16 || channel.type == Type::i32 || channel.type == Type::i64;
+    if (signed_integer) {
+        const auto half = std::int64_t{1} << (channel.bit_length - 1);
+        return std::to_string(-half) + " to " + std::to_string(half - 1);
+    }
+    return "0 to " + std::to_string((std::uint64_t{1} << channel.bit_length) - 1);
+}
+
 std::string_view physical_signal(const Channel& channel)
 {
     if (channel.terminal == "CX7028" && channel.type == Type::boolean) {
@@ -100,18 +114,34 @@ std::string_view physical_signal(const Channel& channel)
 
 std::string export_cpp(const View& state)
 {
-    std::string header = "#pragma once\n\n#include <cx7000/sketch.hpp>\n\nnamespace cx7000::io {\n";
+    std::string header = "#pragma once\n\n#include <cx7000/sketch.hpp>\n#include <array>\n\nnamespace cx7000::io {\n";
     unsigned inputs = 0, outputs = 0;
+    const auto image = process_image_layout(state.channels);
     const auto pins = cpp_pin_names(state);
     for (std::size_t i = 0; i < state.channels.size(); ++i) {
         const auto& channel = state.channels[i];
         auto& slot = channel.output ? outputs : inputs;
         header += "inline constexpr IoChannel<" + std::string(cpp_type(channel.type))
             + (channel.output ? ", true> " : ", false> ") + pins[i] + "{" + std::to_string(slot++) + ", "
-            + std::to_string(channel.address) + "};\n";
+            + std::to_string(channel.address) + ", " + std::to_string(image.channel_bits[i]) + ", "
+            + std::to_string(channel.bit_length) + "};\n";
     }
     header += "inline constexpr unsigned input_count = " + std::to_string(inputs) + ";\n"
-        + "inline constexpr unsigned output_count = " + std::to_string(outputs) + ";\n}\n";
+        + "inline constexpr unsigned output_count = " + std::to_string(outputs) + ";\n";
+    header += "inline constexpr unsigned input_bytes = " + std::to_string(image.input_bytes) + ";\n"
+        + "inline constexpr unsigned output_bytes = " + std::to_string(image.output_bytes) + ";\n";
+    for (bool output : {false, true}) {
+        const auto count = std::count_if(state.channels.begin(), state.channels.end(), [&](const Channel& channel) {
+            return channel.output == output && channel.type == Type::boolean;
+        });
+        header += "inline constexpr std::array<IoChannel<bool, " + std::string(output ? "true" : "false")
+            + ">, " + std::to_string(count) + "> digital_" + (output ? "outputs" : "inputs") + "{{";
+        for (std::size_t i = 0; i < state.channels.size(); ++i) {
+            if (state.channels[i].output == output && state.channels[i].type == Type::boolean) header += pins[i] + ",";
+        }
+        header += "}};\n";
+    }
+    header += "}\n";
     return header;
 }
 
@@ -123,7 +153,7 @@ std::string export_markdown(const View& state, std::string_view address, unsigne
         + "**\n\nModbus TCP bind address `" + markdown_text(address) + ":" + std::to_string(port)
         + "` · Unit 1 · zero-based addresses · most significant register first.\n\n"
           "Include `cx7000_io.hpp` and pass these pins to `digitalRead()`, `digitalWrite()`, "
-          "`analogRead()` or `analogWrite()` in a `cx7000::Sketch`. The numeric calls use the PDO's "
+          "`analogRead()` or `analogWrite()` in the standalone program. The numeric calls use the PDO's "
           "native type and value. A stated hardware signal range can be much narrower than the raw type. "
           "Conversion to engineering units follows the selected PDO and CoE settings.\n\n"
           "| Name | Device / channel | C++ pin | Direction | Modbus address | Type / raw range | Physical signal |\n"
@@ -134,7 +164,7 @@ std::string export_markdown(const View& state, std::string_view address, unsigne
             + " / `" + markdown_text(ch.id) + "` | `cx7000::io::" + pins[i] + "` | "
             + (ch.output ? "Output" : "Input") + " | " + std::string(area_name(ch.area)) + " "
             + std::to_string(ch.address) + " | " + std::string(type_name(ch.type))
-            + " / " + std::string(raw_range(ch.type)) + " | " + std::string(physical_signal(ch)) + " |\n";
+            + " / " + raw_range(ch) + " | " + std::string(physical_signal(ch)) + " |\n";
     }
     doc += "\n[CX7000 digital inputs](https://infosys.beckhoff.com/content/1033/cx7000/9813858827.html)"
            " · [CX7000 digital outputs](https://infosys.beckhoff.com/content/1033/cx7000/9813860747.html)"
