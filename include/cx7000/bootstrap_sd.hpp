@@ -13,6 +13,11 @@ void install_bootstrap_sd(const std::filesystem::path& sd_root, const BootSnapsh
                           const std::filesystem::path& backup_directory,
                           const std::optional<BootBytes>* expected_configuration = nullptr,
                           BootCheckpoint checkpoint = nullptr);
+// Stage an I/O-only project. Replacing a configured card requires an
+// explicit request and saves its previous Port_851 files and configuration.
+void install_master_seed_sd(const std::filesystem::path& sd_root, std::string_view configuration,
+                            const std::filesystem::path& backup_directory, bool replace_project,
+                            BootCheckpoint checkpoint = nullptr);
 void restore_bootstrap_sd(const std::filesystem::path& sd_root,
                           const std::filesystem::path& backup_directory,
                           BootCheckpoint checkpoint = nullptr);

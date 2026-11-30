@@ -76,7 +76,70 @@ die Modbus-Byte-Reihenfolge. Acht-Bit-Werte liegen im unteren Byte.
 Schreibzugriffe müssen sämtliche Wörter des Zielwerts gemeinsam liefern.
 Die vollständige Zuordnung steht im JSON-Export.
 
-## Erstinstallation auf einem CX7000 ohne SPS-Bootprojekt
+## Experimentelle Inbetriebnahme ohne TwinCAT-Bootreferenz
+
+Dieser Weg erzeugt die Bootdateien unter Linux aus dem Quellcode. Er ist
+für die vorhandene Beckhoff-Runtime des CX7000 mit internem E-Bus gedacht.
+Der Start der erzeugten Dateien und der erste Scan sind am CX7000 noch
+zu bestätigen. Verwende für den Versuch eine Kopie der Ziel-SD und
+bewahre die Originalkarte auf. Beide Sicherungsordner müssen neu sein
+und auf dem Linux-Rechner liegen.
+
+1. Ermittle mit `open-cx7000 discover` die IPv4-Adresse und AMS Net ID
+   des Zielgeräts. Schalte es aus und mounte die SD-Kopie. `SD_ROOT` ist
+   das Verzeichnis mit `CX7000Loader.bin`. Für eine Karte mit bestehendem
+   Projekt wie bei Steinhuber verwende `--replace-project`. Auf einer
+   Werkskarte entfällt dieser Schalter.
+
+   ```sh
+   open-cx7000 bootstrap-master-sd SD_ROOT ZIEL_AMS_NET_ID SICHERUNG_VOR_MASTER --replace-project
+   ```
+
+   Der Befehl erzeugt nur das Bootprojekt für den EtherCAT-Master. Eine
+   vorhandene PLC-Anwendung wird mitgesichert und auf der SD-Kopie aus
+   dem Bootverzeichnis entfernt.
+
+2. Hänge die Karte aus und starte den CX7000 damit. Richte bei Bedarf
+   die ADS-Route mit `open-cx7000 route ZIEL_IPV4` ein. Lies den Strang
+   über den Master ein. Das Ergebnis enthält die physischen Positionen
+   und genauen ESI-Identitäten in Reihenfolge.
+
+   ```sh
+   open-cx7000 bootstrap-scan ZIEL_IPV4 --esi ESI_ORDNER > scan.json
+   ```
+
+3. Schalte das Gerät aus und mounte dieselbe Karte wieder. Der nächste
+   Befehl erzeugt aus dem Scan die vollständige I/O-Konfiguration und ein
+   I/O-SPS-Programm mit Watchdog. Für diesen Versuchsaufbau muss der Scan
+   mindestens eine E-Bus-Klemme enthalten.
+
+   ```sh
+   open-cx7000 bootstrap-generated-sd SD_ROOT scan.json PROJEKT_ORDNER SICHERUNG_VOR_SPS --esi ESI_ORDNER
+   ```
+
+   Der Befehl gibt den Paketordner aus. Nach dem Einschalten liest die
+   folgende Prüfung das Ergebnis am Gerät aus. Aktiviere das Gateway
+   erst nach erfolgreicher Prüfung.
+
+   ```sh
+   open-cx7000 bootstrap-check ZIEL_IPV4 PAKET_ORDNER
+   ```
+
+   Nach erfolgreicher Abnahme des Gateways kannst du in Schritt 3 auch
+   `--sketch PROGRAMM.cpp` ergänzen. Ein eigener Sketch startet beim
+   Booten des CX7000. Spiele dafür zuerst die Sicherung vor der SPS
+   zurück, damit die Karte wieder die Scan-Konfiguration enthält.
+
+Bei Problemen stelle die Bootdateien auf der gemounteten SD-Kopie wieder
+her. Nach Schritt 3 zuerst `SICHERUNG_VOR_SPS` zurückspielen, dann
+`SICHERUNG_VOR_MASTER`. Wenn du nur Schritt 1 ausgeführt hast, genügt
+die erste Sicherung.
+
+```sh
+open-cx7000 bootstrap-restore-sd SD_ROOT SICHERUNGSORDNER
+```
+
+## Erstinstallation mit lokaler Bootreferenz
 
 Mit `bootstrap-sd` lässt sich ein neuer Controller unter Linux mit einem
 I/O-Gateway einrichten, wenn `Port_851.app` und `Port_851.crc` auf seiner SD

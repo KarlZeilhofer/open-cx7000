@@ -1,4 +1,5 @@
 #include "cx7000/boot_image.hpp"
+#include "cx7000/boot_seed_app.hpp"
 #include "cx7000/sketch_module.hpp"
 #include "retain_boot_fixture.hpp"
 
@@ -384,12 +385,40 @@ void fixture_tests(const std::filesystem::path& base, const std::filesystem::pat
 }
 }
 
+namespace {
+void generated_boot_tests()
+{
+    using namespace cx7000;
+    const BootBytes glue(0xc4, 0);
+    constexpr unsigned extra_bss = 160 * 1024;
+    constexpr auto extension = 244 + extra_bss;
+    auto receiver = test::retained_module(extra_bss);
+    put_word(receiver, extension + 72, 0);
+    put_word(receiver, extension + 112, 0);
+    put_word(receiver, extension + 52, 7);
+    for (unsigned at = 80; at <= 96; at += 4) put_word(receiver, extension + at, 0);
+    const auto seeded = build_seed_application(glue, receiver);
+    require(seeded.app.size() > 160 * 1024, "Generated application did not exercise native packet splitting");
+    require(seeded.crc == crc(seeded.app), "Generated application CRC differs");
+    require(boot_is_seed_application(seeded) && boot_has_sketch_module(seeded), "Generated boot identity or module missing");
+    require(!boot_requires_native_retain(seeded), "Generated boot falsely requests retain");
+    require(build_seed_application(glue, receiver) == seeded, "Generated boot is not deterministic");
+    auto damaged = seeded;
+    damaged.crc[4] ^= 1;
+    reject([&] { (void)boot_has_sketch_module(damaged); }, "Companion CRC does not match the boot application");
+    reject([&] { (void)build_seed_application({}, receiver); }, "Invalid seed PLC glue layout");
+    reject([&] { (void)build_seed_application(glue, test::retained_module()); },
+           "Native retain is unavailable in generated PLC applications");
+}
+}
+
 int main(int argc, char** argv)
 {
     try {
         if (argc != 1 && argc != 4) throw std::runtime_error("Usage: boot_image_test [BASE_DIR CANDIDATE_DIR MAIN.bin]");
         malformed_tests();
         malformed_module_tests();
+        generated_boot_tests();
         if (argc == 4) fixture_tests(argv[1], argv[2], argv[3]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

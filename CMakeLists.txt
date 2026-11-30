@@ -28,7 +28,7 @@ target_compile_features(cx7000_boot_image PUBLIC cxx_std_20)
 target_compile_options(cx7000_boot_image PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(cx7000_boot_image PRIVATE OpenSSL::Crypto)
 
-add_library(cx7000_core STATIC src/discovery.cpp src/ads.cpp src/boot_deploy.cpp src/boot_map.cpp src/bootstrap_config.cpp src/bootstrap_sd.cpp src/native_profile.cpp src/native_topology.cpp src/native_startup_templates.cpp src/native_retain_config.cpp src/esi.cpp src/gateway.cpp src/io_program.cpp src/modbus.cpp src/sketch_export.cpp src/project.cpp)
+add_library(cx7000_core STATIC src/discovery.cpp src/ads.cpp src/boot_deploy.cpp src/boot_map.cpp src/boot_seed_config.cpp src/boot_seed_plc_config.cpp src/bootstrap_config.cpp src/bootstrap_sd.cpp src/native_profile.cpp src/native_topology.cpp src/native_startup_templates.cpp src/native_retain_config.cpp src/esi.cpp src/gateway.cpp src/io_program.cpp src/modbus.cpp src/sketch_export.cpp src/project.cpp)
 target_include_directories(cx7000_core PUBLIC include PRIVATE "${RAPIDJSON_INCLUDE_DIR}")
 target_compile_features(cx7000_core PUBLIC cxx_std_20)
 target_compile_options(cx7000_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -60,6 +60,10 @@ if(BUILD_TESTING)
     add_executable(cx7000_bootstrap_sd_test tests/bootstrap_sd.cpp)
     target_link_libraries(cx7000_bootstrap_sd_test PRIVATE cx7000_core)
     add_test(NAME bootstrap_sd COMMAND cx7000_bootstrap_sd_test)
+
+    add_executable(cx7000_boot_seed_config_test tests/boot_seed_config.cpp)
+    target_link_libraries(cx7000_boot_seed_config_test PRIVATE cx7000_core tinyxml2::tinyxml2)
+    add_test(NAME boot_seed_config COMMAND cx7000_boot_seed_config_test)
 
     add_executable(cx7000_native_retain_config_test tests/native_retain_config.cpp)
     target_link_libraries(cx7000_native_retain_config_test PRIVATE cx7000_core)
@@ -172,5 +176,6 @@ install(FILES include/cx7000/output_frame.hpp include/cx7000/watchdog.hpp includ
 install(FILES examples/standalone/entry.cpp examples/standalone/output_receiver.cpp
     examples/standalone/output_receiver_memory.hpp examples/standalone/watchdog-reference.ld
     examples/standalone/sketch_runtime.cpp examples/standalone/sketch_module.ld examples/standalone/sketch_trampoline.S
+    examples/standalone/seed_plc.S examples/standalone/seed_plc.ld
     examples/standalone/native_services.cpp examples/standalone/native_retain.cpp examples/standalone/native_spi.cpp
     DESTINATION "${CMAKE_INSTALL_DATADIR}/open-cx7000/examples/standalone")

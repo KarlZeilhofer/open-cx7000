@@ -1,10 +1,13 @@
 #include "cx7000/io_program.hpp"
 #include "cx7000/boot_deploy.hpp"
 #include "cx7000/boot_map.hpp"
+#include "cx7000/boot_seed_app.hpp"
+#include "cx7000/boot_seed_config.hpp"
 #include "cx7000/io_compiler.hpp"
 #include "cx7000/sketch_module.hpp"
 #include "cx7000/native_topology.hpp"
 #include "cx7000/native_retain_config.hpp"
+#include "boot_seed_plc_config.hpp"
 #include "deployment_lock.hpp"
 
 #include <openssl/sha.h>
@@ -167,6 +170,7 @@ void copy_resources(const fs::path& directory)
                             "include/cx7000/diagnostics.hpp", "include/cx7000/native_services.hpp",
                             "include/cx7000/retain.hpp", "include/cx7000/native_retain.hpp", "include/cx7000/native_spi.hpp",
                             "examples/standalone/sketch_runtime.cpp", "examples/standalone/sketch_module.ld",
+                            "examples/standalone/seed_plc.S", "examples/standalone/seed_plc.ld",
                             "examples/standalone/sketch_trampoline.S", "examples/standalone/native_services.cpp",
                             "examples/standalone/native_retain.cpp", "examples/standalone/native_spi.cpp"}) {
         const fs::path relative(name);
@@ -237,24 +241,22 @@ void run(const std::vector<std::string>& arguments, const fs::path& log, const s
     }
 }
 
-std::string artifact_digest(const fs::path& directory, bool custom)
+std::string artifact_digest(const fs::path& directory, bool custom, bool use_seed = false)
 {
     std::string content;
-    for (const auto* name : {"Port_851.app", "Port_851.crc", "CurrentConfig.xml", "PreviousConfig.xml",
-                            "main.bin", "config.json", "cx7000_io.hpp", "IO.md", "reference/Port_851.app",
-                            "reference/Port_851.crc", "reference/CurrentConfig.xml"}) {
+    const auto include = [&](const char* name) {
         const auto bytes = read_local_boot_file(directory / name);
         content += name;
         content += '\n' + std::to_string(bytes.size()) + '\n';
         content.append(bytes.begin(), bytes.end());
+    };
+    for (const auto* name : {"Port_851.app", "Port_851.crc", "CurrentConfig.xml", "PreviousConfig.xml",
+                            "main.bin", "config.json", "cx7000_io.hpp", "IO.md"}) include(name);
+    if (!use_seed) {
+        for (const auto* name : {"reference/Port_851.app", "reference/Port_851.crc", "reference/CurrentConfig.xml"}) include(name);
     }
     if (custom || fs::exists(directory / "module.bin")) {
-        for (const auto* name : {"sketch.cpp", "module.bin", "sketch.elf"}) {
-            const auto bytes = read_local_boot_file(directory / name);
-            content += name;
-            content += '\n' + std::to_string(bytes.size()) + '\n';
-            content.append(bytes.begin(), bytes.end());
-        }
+        for (const auto* name : {"sketch.cpp", "module.bin", "sketch.elf"}) include(name);
     }
     return digest(content);
 }
@@ -501,9 +503,11 @@ void IoProgram::compile_sketch(const View& view, std::string_view source, std::s
 }
 
 void IoProgram::compile_program(const View& view, std::optional<std::string_view> sketch,
-                                std::string_view modbus_address, unsigned modbus_port, const BootSnapshot* saved_reference)
+                                std::string_view modbus_address, unsigned modbus_port,
+                                const BootSnapshot* saved_reference, bool use_seed)
 {
     require_view(view);
+    const bool offline = saved_reference || use_seed;
     const auto checkpoint = [&] {
         if (state_->stopping.load()) throw std::runtime_error("Server wird beendet. I/O-SPS-Aktion abgebrochen.");
     };
@@ -514,7 +518,7 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
         state_->progress = {"compiling", "Scan und Bootreferenz prüfen …", "", 0, 0, false, false};
         state_->progress.kind = sketch ? "sketch" : "io";
         state_->sketch_source.reset();
-        state_->offline = saved_reference != nullptr;
+        state_->offline = offline;
         state_->requires_retain = false;
         state_->key.clear();
         state_->build.clear();
@@ -522,7 +526,7 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
     try {
         const auto directory = build_directory(state_->workspace.empty() ? default_workspace() : state_->workspace);
         const detail::DeploymentLock deployment(view.bus.controller.net_id);
-        auto current_bus = saved_reference ? view.bus : inspect_bus(view.bus.controller, view.bus.local_net_id);
+        auto current_bus = offline ? view.bus : inspect_bus(view.bus.controller, view.bus.local_net_id);
         require_inventory(view.bus, current_bus);
         for (std::size_t i = 0; i < current_bus.configured.size(); ++i) {
             current_bus.configured[i].pdo_assignment = view.bus.configured[i].pdo_assignment;
@@ -530,7 +534,11 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
         }
         checkpoint();
         BootSnapshot reference;
-        if (saved_reference) {
+        if (use_seed) {
+            const auto& target = view.bus.controller.net_id;
+            const auto xml = add_seed_plc_configuration(build_master_compile_seed(target), target);
+            reference.config.assign(xml.begin(), xml.end());
+        } else if (saved_reference) {
             reference = *saved_reference;
             fs::create_directory(directory / "reference");
             write_local_boot_file(directory / "reference/Port_851.app", reference.boot.app);
@@ -544,7 +552,7 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
         }
         checkpoint();
         if (!reference.autostart.empty()) throw std::runtime_error("Die Bootreferenz hat einen nicht unterstützten Autostart-Marker.");
-        verify_boot_replacement(reference.boot, reference.boot);
+        if (!use_seed) verify_boot_replacement(reference.boot, reference.boot);
         const std::string before(reference.config.begin(), reference.config.end());
         std::vector<Identity> identities;
         for (const auto& terminal : current_bus.configured) identities.push_back(terminal.identity);
@@ -625,8 +633,8 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
             run(arguments, directory / "compiler.log", checkpoint);
             run({compiler, "-mthumb", "-mcpu=cortex-m7", "-mfloat-abi=hard", "-mfpu=fpv5-d16",
                 "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none",
-                "-T", (source / "examples/standalone/watchdog-reference.ld").string(),
-                (source / "examples/standalone/sketch_trampoline.S").string(),
+                "-T", (source / "examples/standalone" / (use_seed ? "seed_plc.ld" : "watchdog-reference.ld")).string(),
+                (source / "examples/standalone" / (use_seed ? "seed_plc.S" : "sketch_trampoline.S")).string(),
                 "-o", (directory / "trampoline.elf").string()}, directory / "compiler.log", checkpoint);
             run({objcopy, "-j", ".text", "-O", "binary", (directory / "trampoline.elf").string(),
                 (directory / "main.bin").string()}, directory / "compiler.log", checkpoint);
@@ -643,12 +651,13 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
                 sketch ? ProcessProgramMode::sketch : ProcessProgramMode::receiver, options);
             module_info = inspect_sketch_module(module);
             write_local_boot_file(directory / "module.bin", module);
-            pair = pack_boot_module(reference.boot, read_local_boot_file(directory / "main.bin"), module);
+            const auto glue = read_local_boot_file(directory / "main.bin");
+            pair = use_seed ? build_seed_application(glue, module) : pack_boot_module(reference.boot, glue, module);
         }
-        verify_boot_replacement(reference.boot, pair);
+        if (!use_seed) verify_boot_replacement(reference.boot, pair);
         write_local_boot_file(directory / "Port_851.app", pair.app);
         write_local_boot_file(directory / "Port_851.crc", pair.crc);
-        const auto artifact = artifact_digest(directory, sketch.has_value());
+        const auto artifact = artifact_digest(directory, sketch.has_value(), use_seed);
         save(directory / "artifact.sha256", artifact + '\n');
         std::scoped_lock lock(state_->mutex);
         state_->key = fingerprint(view);
@@ -670,9 +679,10 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
                 + (state_->requires_retain ? " Native NOVRAM-Zugriffe sind am Gerät noch nicht bestätigt; Upload gesperrt." : " Bereit zum Upload.");
             if (state_->requires_retain) state_->progress.can_upload = false;
         }
-        if (saved_reference) {
+        if (offline) {
             state_->progress.can_upload = false;
-            state_->progress.message += " Offline-Build aus gespeicherter Referenz; vor Web-Upload online scannen und kompilieren.";
+            state_->progress.message += use_seed ? " Experimenteller eigenständiger Boot-Build für SD."
+                : " Offline-Build aus gespeicherter Referenz; vor Web-Upload online scannen und kompilieren.";
         }
     } catch (const std::exception& error) {
         std::scoped_lock lock(state_->mutex);
@@ -680,6 +690,14 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
         state_->progress.message = error.what();
         throw;
     }
+}
+
+void IoProgram::compile_from_seed(const View& plan, std::optional<std::string_view> source)
+{
+    if (source && (source->empty() || source->size() > 65536 || source->find('\0') != std::string_view::npos)) {
+        throw std::invalid_argument("Sketch-Quelltext muss 1 bis 65536 Bytes ohne Nullzeichen enthalten.");
+    }
+    compile_program(plan, source, "127.0.0.1", 1502, nullptr, true);
 }
 
 void IoProgram::compile_from_reference(const View& plan, const BootSnapshot& reference, std::optional<std::string_view> source,

@@ -1,4 +1,5 @@
 #include "cx7000/boot_image.hpp"
+#include "cx7000/boot_seed_app.hpp"
 #include "cx7000/sketch_module.hpp"
 
 #include <openssl/sha.h>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <span>
 #include <set>
@@ -341,6 +343,35 @@ Bytes native_record_bytes(unsigned tag, Span content, unsigned length_width = 0)
     return result;
 }
 
+void append(Bytes& bytes, Span suffix)
+{
+    bytes.insert(bytes.end(), suffix.begin(), suffix.end());
+}
+
+void append_word(Bytes& bytes, std::uint32_t value)
+{
+    const auto offset = bytes.size();
+    bytes.resize(offset + 4);
+    put_word(bytes, offset, value);
+}
+
+void append_section(Bytes& bytes, unsigned tag, Span section, unsigned width)
+{
+    append(bytes, native_record_bytes(tag, section, width));
+}
+
+Bytes native_memory(unsigned area, std::uint32_t address, Span data)
+{
+    Bytes location{static_cast<std::uint8_t>(area), 0};
+    append_word(location, address);
+    Bytes content;
+    append_word(content, data.size());
+    append(content, data);
+    auto block = native_record_bytes(0x21, location);
+    append_section(block, 0x22, content, 3);
+    return native_record_bytes(0xa0, block, block.size() < 0x4000 ? 2 : 6);
+}
+
 // Native downloads are a stream of <=64 KiB packets. Each continuation carries
 // its own sequence record and memory-container header, not a repeated PLC header.
 constexpr std::size_t packet_payload_limit = 65536 - 20;
@@ -453,7 +484,7 @@ Bytes packetized(Span app)
     return result;
 }
 
-Span reference_main(const BootPair& pair)
+void require_port_851(const BootPair& pair)
 {
     auto reader = Span(pair.app);
     auto [header, body] = record(reader);
@@ -467,6 +498,11 @@ Span reference_main(const BootPair& pair)
         !std::equal(pair.crc.begin(), pair.crc.end(), expected.begin())) {
         throw std::runtime_error("Companion CRC does not match the boot application");
     }
+}
+
+Span reference_main(const BootPair& pair)
+{
+    require_port_851(pair);
     const auto main = code_at(pair.app, 0x1588);
     const auto timer = code_at(pair.app, 0x1730);
     const auto init = code_at(pair.app, 0x3020);
@@ -477,6 +513,27 @@ Span reference_main(const BootPair& pair)
     }
     inspect_container(pair.app);
     return main;
+}
+
+BootPair attach_module(BootPair base, Span module)
+{
+    const auto image = inspect_container(base.app);
+    Bytes records;
+    constexpr std::size_t fragment_size = 48 * 1024;
+    for (std::size_t offset = 0; offset < module.size(); offset += fragment_size) {
+        const auto fragment = module.subspan(offset, std::min(fragment_size, module.size() - offset));
+        append(records, native_memory(1, sketch_module_address + offset, fragment));
+    }
+    base.app.insert(base.app.begin() + image.table.end, records.begin(), records.end());
+    put_word(base.app, 0x88, base.app.size() - 0x90);
+    put_word(base.app, 0xa4, image.blocks.size() + 1);
+    padded_integer(base.app, 0xe6, 6, image.table.end - image.table.data + records.size());
+    // As with native continuation packets, all contiguous fragments are one logical record.
+    base.app = packetized(base.app);
+    base.crc = crc(base.app);
+    const auto normalized = flattened(base);
+    inspect_container(normalized.app);
+    return base;
 }
 }
 
@@ -497,49 +554,135 @@ BootPair pack_boot_code(BootPair reference, Span code)
 BootPair pack_boot_module(BootPair reference, Span trampoline, Span module)
 {
     validate_module(module);
-    reference = pack_boot_code(std::move(reference), trampoline);
-    const auto image = inspect_container(reference.app);
-    Bytes records;
-    constexpr std::size_t fragment_size = 48 * 1024;
-    for (std::size_t offset = 0; offset < module.size(); offset += fragment_size) {
-        const auto fragment = module.subspan(offset, std::min(fragment_size, module.size() - offset));
-        Bytes location{1, 0, 0, 0, 0, 0};
-        put_word(location, 2, sketch_module_address + offset);
-        Bytes content(4);
-        put_word(content, 0, fragment.size());
-        content.insert(content.end(), fragment.begin(), fragment.end());
-        auto body = native_record_bytes(0x21, location);
-        // Native ARM size words, payloads and subsequent commands stay aligned.
-        const auto contents = native_record_bytes(0x22, content, 3);
-        body.insert(body.end(), contents.begin(), contents.end());
-        const auto item = native_record_bytes(0xa0, body, body.size() < 0x4000 ? 2 : 6);
-        records.insert(records.end(), item.begin(), item.end());
-    }
-    reference.app.insert(reference.app.begin() + image.table.end, records.begin(), records.end());
-    put_word(reference.app, 0x88, reference.app.size() - 0x90);
-    // Like XAE's continuation fragments, all contiguous chunks are one logical
-    // memory block. The import count at 0xa8 remains unchanged.
-    put_word(reference.app, 0xa4, image.blocks.size() + 1);
-    padded_integer(reference.app, 0xe6, 6, image.table.end - image.table.data + records.size());
-    reference.app = packetized(reference.app);
-    reference.crc = crc(reference.app);
+    reference = attach_module(pack_boot_code(std::move(reference), trampoline), module);
     const auto normalized = flattened(reference);
     reference_main(normalized);
     return reference;
 }
 
+namespace {
+constexpr std::uint32_t seed_header_id = 0x4f435837;
+constexpr std::uint32_t seed_initialize = 0x08;
+constexpr std::uint32_t seed_relocate = 0x40;
+constexpr std::uint32_t seed_cycle = 0x80;
+constexpr std::uint32_t seed_resident = 0x5e6a4;
+constexpr std::uint32_t seed_clock_slot = 0x5efdc;
+constexpr std::uint32_t seed_main_slot = 0x5f148;
+constexpr std::uint32_t seed_pou_descriptor = 0x5f39c;
+
+Bytes words(std::initializer_list<std::uint32_t> values)
+{
+    Bytes result;
+    for (const auto value : values) append_word(result, value);
+    return result;
+}
+
+Bytes seed_prefix()
+{
+    constexpr std::array<std::uint8_t, 12> port{'P', 'o', 'r', 't', '_', '8', '5', '1'};
+    Bytes header;
+    append_section(header, 0x70, port, 3);
+    append_section(header, 0x71, words({seed_header_id, 0, 0, 0, seed_application_id, 0, 0, 0}), 3);
+    append_section(header, 0x74, words({0x4711}), 3);        // Download handle.
+    append_section(header, 0x75, words({0x10020006}), 3);    // ARMv7-M application platform.
+    append_section(header, 0x77, words({0x1000}), 3);
+    append_section(header, 0x76, words({0x0100000c}), 3);    // Native PLC version flags.
+    auto file = native_record_bytes(0x81, header, 2);
+    append(file, words({0x0010cd55, 0x00030002, 0, 16, 0}));
+    append_section(file, 0x81, native_record_bytes(0x10, Span(port).first(10)), 2);
+    append(file, words({0x0010cd55, 0x00050002, 0, 0, 0}));
+    append_section(file, 0, words({0x4711, 0}), 3);        // Packet sequence record.
+    return file;
+}
+
+Bytes seed_imports()
+{
+    // The existing sketch runtime uses the PLC's millisecond clock calling
+    // convention. Describe only this import, resolved by the loaded runtime.
+    constexpr std::array<std::uint8_t, 12> name{'G', 'E', 'T', '_', '_', 'T', 'I', 'M', 'E'};
+    Bytes symbol{0, 0};  // Native data area.
+    append(symbol, words({seed_clock_slot, 0}));
+    append(symbol, name);
+
+    Bytes target{0, 0};
+    append(target, words({seed_clock_slot, 0x296e9c47, 0, 0}));  // GET__TIME symbol hash.
+    auto binding = native_record_bytes(0x01, target);
+    append_section(binding, 0x02, Span(name).first(10), 1);
+
+    auto result = native_record_bytes(0x50, symbol);
+    append_section(result, 0x80, binding, 2);
+    return result;
+}
+
+Bytes seed_resident_data()
+{
+    // Declare one POU and omit the debugger's type and name dictionary.
+    // Open CX7000 communicates with the module through fixed process offsets.
+    auto pou = words({0, 0x03051700, 0x00020001, 5, process_image_control_address,
+        seed_header_id, seed_application_id, 16, 1, seed_cycle, seed_main_slot, seed_header_id, 0});
+    put_word(pou, 0, pou.size());
+    Bytes resident(0x5f71c - seed_resident, 0);
+    std::copy(pou.begin(), pou.end(), resident.begin() + (seed_pou_descriptor - seed_resident));
+    return resident;
+}
+
+BootPair seed_image(Span glue)
+{
+    auto app = seed_prefix();
+    const auto metadata = words({0x00010002, 2, 1, seed_header_id, 0, 0, 0,
+        seed_application_id, 0, 0, 0, 0x100000, 0x013f0000, 0x100000, 0x00400001, 0, 0});
+    append_section(app, 1, metadata, 3);
+    auto memory = native_memory(1, 0, glue);
+    append(memory, native_memory(0, seed_resident, seed_resident_data()));
+    append_section(app, 0x82, memory, 6);
+    append_section(app, 0x85, seed_imports(), 6);
+    append_section(app, 0x88, {}, 2);
+
+    constexpr std::array<std::uint8_t, 18> name{'O', 'p', 'e', 'n', 'C', 'X', '7', '0', '0', '0'};
+    const auto project = native_record_bytes(1, name);
+    append_section(app, 0x87, project, 2);
+    append_section(app, 0x20089, native_record_bytes(1, {}, 3), 1);
+
+    const auto callbacks = words({
+        0x10660, seed_initialize, 0x661, 0x5f354, 0x664, 0x5f358, 0x663, 0x5f180,
+        0x10662, seed_relocate, 0x665, 0x5eb80, 0x66b, 0x5f718, 0x66f, seed_pou_descriptor,
+        0x0080846e, 0, 0x00808466, 0x0305153d, 0x00808473, 0x03051514, 0x00808467, 0x0100000c});
+    append_section(app, 0x86, callbacks, 2);
+    put_word(app, 0x88, app.size() - 0x90);
+    return {app, crc(app)};
+}
+
+NativeImage inspect_application(const BootPair& normalized)
+{
+    if (boot_is_seed_application(normalized)) require_port_851(normalized);
+    else reference_main(normalized);
+    return inspect_container(normalized.app);
+}
+}
+
+bool boot_is_seed_application(const BootPair& pair)
+{
+    return pair.app.size() >= 0xe4 && word(pair.app, 0x18) == seed_header_id
+        && word(pair.app, 0x28) == seed_application_id && word(pair.app, 0xbc) == seed_application_id;
+}
+
+BootPair build_seed_application(Span glue, Span module)
+{
+    if (glue.size() != 0xc4 || word(glue, 0xc0) != 0) throw std::runtime_error("Invalid seed PLC glue layout");
+    const auto info = inspect_sketch_module(module);
+    if (info.retain_bytes) throw std::runtime_error("Native retain is unavailable in generated PLC applications");
+    return attach_module(seed_image(glue), module);
+}
+
 bool boot_has_sketch_module(const BootPair& reference)
 {
-    const auto normalized = flattened(reference);
-    reference_main(normalized);
-    return !inspect_container(normalized.app).modules.empty();
+    return !inspect_application(flattened(reference)).modules.empty();
 }
 
 bool boot_requires_native_retain(const BootPair& reference)
 {
     const auto normalized = flattened(reference);
-    reference_main(normalized);
-    const auto image = inspect_container(normalized.app);
+    const auto image = inspect_application(normalized);
     if (image.modules.empty()) return false;
     Bytes module;
     for (const auto& block : image.modules) {

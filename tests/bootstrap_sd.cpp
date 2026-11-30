@@ -88,6 +88,35 @@ void guards(const fs::path& base)
     rejects([&] { bootstrap_sd_configuration(card); }, "Expected CX7000 SD marker");
 }
 
+void scan_seed_roundtrip(const fs::path& base)
+{
+    const auto card = base / "scan-card";
+    const auto backup = base / "scan-backup";
+    const auto app = card / boot_dir / "Plc/Port_851.app";
+    const auto crc = card / boot_dir / "Plc/Port_851.crc";
+    const auto marker = card / boot_dir / "Plc/Port_851.autostart";
+    const auto config = card / boot_dir / "CurrentConfig.xml";
+    constexpr std::string_view scan_only = "Generated I/O-only project for regression test";
+    make_card(card);
+    check(!fs::exists(backup), "Expected new backup path");
+    rejects([&] { install_master_seed_sd(card, scan_only, backup, false); }, "use --replace-project");
+    write_local_boot_file(app, BootBytes{1});
+    write_local_boot_file(crc, BootBytes{2});
+    write_local_boot_file(marker, {});
+    rejects([&] { install_master_seed_sd(card, scan_only, backup, false); }, "Port_851 boot pair");
+    check(!fs::exists(backup), "A refused replacement created a backup");
+
+    install_master_seed_sd(card, scan_only, backup, true);
+    check(!fs::exists(app) && !fs::exists(crc) && !fs::exists(marker),
+          "The scan-only project contains an old PLC boot file");
+    check(bootstrap_sd_configuration(card) == BootBytes(scan_only.begin(), scan_only.end()),
+          "The scan-only config differs after installation");
+    restore_bootstrap_sd(card, backup);
+    check(read_local_boot_file(app) == BootBytes{1} && read_local_boot_file(crc) == BootBytes{2}
+          && read_local_boot_file(marker).empty() && read_local_boot_file(config) == factory_config,
+          "Rollback did not restore the previous PLC and configuration");
+}
+
 // Full file exchanges use an optional real local package. No vendor boot data
 // is checked into this repository just to exercise the transaction.
 void fixture_roundtrip(const fs::path& base, const fs::path& package)
@@ -155,6 +184,7 @@ int main(int argc, char** argv)
     try {
         const TemporaryDirectory root;
         guards(root.path);
+        scan_seed_roundtrip(root.path);
         if (argc == 2) fixture_roundtrip(root.path, argv[1]);
         else if (argc != 1) throw std::runtime_error("Usage: cx7000_bootstrap_sd_test [local compiled package]");
     } catch (const std::exception& error) {

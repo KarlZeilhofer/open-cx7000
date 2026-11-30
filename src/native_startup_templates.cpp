@@ -174,4 +174,100 @@ NativeStartupTemplates derive_native_startup_templates(std::span<const NativeByt
     };
     return {derive(choose(false), false), derive(choose(true), true)};
 }
+
+NativeBytes standard_native_input_startup()
+{
+    constexpr unsigned automatic = 0, station = 1001, process_image = 0x03040020;
+    constexpr unsigned product = 0x03ec3052, revision = 0x00120000;
+    const std::string_view name = "EL1004";
+    NativeBytes payload(104);
+    std::copy(name.begin(), name.end(), payload.begin() + 8);
+    patch(payload, 4, payload.size());
+    patch(payload, 0x28, 2);
+    patch(payload, 0x2c, product);
+    patch(payload, 0x30, revision);
+    patch(payload, 0x3a, station, 2);
+    patch(payload, 0x3c, 1, 2);
+    patch(payload, 0x3e, 0x04c4, 2);
+    patch(payload, 0x40, payload.size(), 2);
+    patch(payload, 0x48, 6, 2);
+    patch(payload, 0x52, 1, 2);
+    patch(payload, 0x54, 0x8000000c);
+    for (const auto offset : {0x5c, 0x5e, 0x60}) patch(payload, offset, 1000, 2);
+    patch(payload, 0x62, 0x33, 2);
+
+    // Process frame reference, label, and the synthetic input window.
+    append(payload, 12); append(payload, 4); append(payload, 0x01000000);
+    append(payload, 40); append(payload, 6);
+    payload.insert(payload.end(), name.begin(), name.end());
+    payload.resize(payload.size() + 32 - name.size());
+    NativeBytes process(44);
+    patch(process, 0, process.size()); patch(process, 4, 10);
+    patch(process, 8, process_image); patch(process, 12, 41); patch(process, 16, 41);
+    patch(process, 22, 1, 2); patch(process, 24, 0x2f90);
+    patch(process, 32, 0x00010004); patch(process, 36, 0x0638);
+    payload.insert(payload.end(), process.begin(), process.end());
+    constexpr std::string_view description = "<ProcessData></ProcessData>";
+    append(payload, 8 + description.size()); append(payload, 8);
+    payload.insert(payload.end(), description.begin(), description.end());
+    patch(payload, 0, payload.size());
+
+    std::vector<NativeStartupCommand> commands;
+    const auto command = [&](std::string comment, unsigned transition, unsigned address, unsigned reg, unsigned command_flags,
+                             unsigned op, unsigned expected_wkc, unsigned flags, unsigned deadline, NativeBytes data,
+                             NativeBytes expected = {}, NativeBytes mask = {}, unsigned retries = 3) {
+        commands.push_back({transition, address, reg, 0, command_flags, op, expected_wkc, flags, deadline, retries, 0,
+                            std::move(data), std::move(expected), std::move(mask), std::move(comment)});
+    };
+    const auto set = [&](std::string state, unsigned value, unsigned transition, unsigned address,
+                         unsigned flags, unsigned op, unsigned wkc, unsigned timeout, unsigned retries = 3) {
+        command("set device state to " + state, transition, address, 0x0120, flags, op, wkc, 1, timeout,
+                {static_cast<std::uint8_t>(value), 0}, {}, {}, retries);
+    };
+    const auto check = [&](std::string state, unsigned value, unsigned transition, unsigned address, unsigned command_flags,
+                           unsigned op, unsigned wkc, unsigned flags, unsigned timeout, std::size_t length, unsigned mask) {
+        NativeBytes expected(length), bits(length);
+        expected[0] = value;
+        bits[0] = mask;
+        command("check device state for " + state, transition, address, 0x0130, command_flags, op, wkc, flags,
+                timeout, NativeBytes(length), std::move(expected), std::move(bits));
+    };
+    set("INIT", 1, 2, automatic, 0x24, 5, 0xffff, 5000);
+    check("INIT", 1, 1, automatic, 0x24, 1, 0xffff, 0x0d, 5000, 2, 0x0f);
+    check("INIT", 1, 1, automatic, 0, 4, 0xffff, 0x0d, 10000, 2, 0x0f);
+    set("INIT", 1, 2, automatic, 1, 2, 1, 3000);
+    check("INIT", 1, 1, automatic, 1, 2, 1, 0x0d, 3000, 2, 0x0f);
+    command("assign EEPROM to ECAT", 2, automatic, 0x0500, 1, 0, 1, 1, 0, {0});
+    const auto identity = [&](std::string label, unsigned word_offset, unsigned value, unsigned width, unsigned flags) {
+        NativeBytes expected;
+        append(expected, value, width);
+        command(label, 2, automatic, 0x0502, 1, 0, 1, 0, 0,
+                {0, 1, static_cast<std::uint8_t>(word_offset), 0, 0, 0});
+        command(std::move(label), 1, automatic, 0x0508, 1, 0, 1, flags, 100, NativeBytes(width), expected);
+    };
+    identity("check vendor id", 8, 2, 4, 0x105);
+    identity("check product code", 10, product, 4, 0x205);
+    identity("check revision number (lo word)", 12, revision & 0xffff, 2, 0x505);
+    command("set physical address", 2, automatic, 0x0010, 1, 2, 1, 1, 0, {0xe9, 3});
+    set("PREOP", 2, 5, station, 0x88, 0, 0xffff, 200, 300);
+    command("clear sms", 5, station, 0x0800, 0xa9, 1, 0xffff, 0, 0, NativeBytes(8));
+    command("set sm 0 (inputs)", 5, station, 0x0800, 2, 0, 1, 0, 0, NativeBytes(8));
+    command("set fmmu 0 (inputs)", 5, station, 0x0600, 2, 0, 1, 0, 0, NativeBytes(16));
+    set("SAFEOP", 4, 5, station, 0x40, 0, 0xffff, 200);
+    command("clear fmmu 0", 5, station, 0x0600, 0xa8, 1, 0xffff, 0, 0, NativeBytes(16));
+    check("PREOP", 2, 4, station, 0x88, 0, 0xffff, 0x0d, 5000, 6, 0x0f);
+    command("assign EEPROM to PDI", 5, station, 0x0500, 1, 2, 1, 1, 0, {1});
+    command("assign EEPROM back to ECAT", 2, automatic, 0x0500, 0, 8, 0xffff, 1, 0, {0});
+    set("PREOP", 2, 5, station, 1, 0, 1, 3000, 300);
+    check("PREOP", 2, 4, station, 1, 0, 1, 0x1d, 3000, 6, 0x1f);
+    command("assign EEPROM back to ECAT", 2, automatic, 0x0500, 1, 4, 0xffff, 1, 0, {0});
+    set("BOOT", 3, 5, station, 0, 2, 1, 3000);
+    check("BOOT", 3, 4, station, 0, 2, 1, 0x0d, 3000, 6, 0x1f);
+    set("SAFEOP", 4, 5, station, 2, 0, 1, 10000);
+    check("SAFEOP", 4, 4, station, 2, 0, 1, 0x1d, 10000, 6, 0x1f);
+    check("SAFEOP", 4, 4, station, 0x40, 0, 0xffff, 0x0d, 200, 6, 0x0f);
+    set("OP", 8, 5, station, 0x10, 0, 1, 10000);
+    check("OP", 8, 4, station, 0x10, 0, 1, 0x91d, 10000, 6, 0x1f);
+    return replace_native_startup(payload, commands);
+}
 }

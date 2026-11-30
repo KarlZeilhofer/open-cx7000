@@ -1,4 +1,5 @@
 #include "cx7000/bootstrap_sd.hpp"
+#include "cx7000/bootstrap_config.hpp"
 
 #include <openssl/sha.h>
 
@@ -289,6 +290,14 @@ void apply_files(const Card& card, const Files& before, const Files& after, cons
     }
 }
 
+fs::path backup_location(const Card& card, const fs::path& backup_directory)
+{
+    const auto backup = fs::absolute(backup_directory);
+    auto path = directory(backup.parent_path()) / backup.filename();
+    check_backup_location(card, path);
+    return path;
+}
+
 void lock_card(const Descriptor& card)
 {
     if (card.get() < 0 || ::flock(card.get(), LOCK_EX | LOCK_NB)) {
@@ -328,9 +337,33 @@ void install_bootstrap_sd(const fs::path& sd_root, const BootSnapshot& candidate
         throw std::runtime_error("CurrentConfig.xml changed while preparing the first installation");
     }
     const auto installed = first_install_files(candidate);
-    const auto backup = fs::absolute(backup_directory);
-    const auto backup_path = directory(backup.parent_path()) / backup.filename();
-    check_backup_location(card, backup_path);
+    const auto backup_path = backup_location(card, backup_directory);
+    if (checkpoint) checkpoint();
+    save_backup(card, backup_path, original, installed);
+    apply_files(card, original, installed, backup_path, checkpoint);
+}
+
+void install_master_seed_sd(const fs::path& sd_root, std::string_view configuration,
+                            const fs::path& backup_directory, bool replace_project, BootCheckpoint checkpoint)
+{
+    if (configuration.empty()) throw std::invalid_argument("No EtherCAT seed configuration supplied");
+    const auto card = inspect_card(sd_root);
+    const Descriptor lock(::open(card.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    lock_card(lock);
+    const auto original = read_files(card.paths);
+    if (!replace_project) {
+        require_blank(original);
+        if (original[File::configuration]) {
+            const auto& xml = *original[File::configuration];
+            if (!is_factory_boot_configuration({reinterpret_cast<const char*>(xml.data()), xml.size()})) {
+                throw std::runtime_error("The SD already contains a TwinCAT configuration; use --replace-project to replace it with a backup");
+            }
+        }
+    }
+
+    Files installed;
+    installed[File::configuration] = BootBytes(configuration.begin(), configuration.end());
+    const auto backup_path = backup_location(card, backup_directory);
     if (checkpoint) checkpoint();
     save_backup(card, backup_path, original, installed);
     apply_files(card, original, installed, backup_path, checkpoint);
@@ -350,7 +383,6 @@ void restore_bootstrap_sd(const fs::path& sd_root, const fs::path& backup_direct
     if (!saved || !std::equal(saved->begin(), saved->end(), expected.begin(), expected.end())) {
         throw std::runtime_error("The SD backup is incomplete, changed, or belongs to a different card");
     }
-    require_blank(original);
     const auto current = read_files(card.paths);
     constexpr std::array<std::uint8_t, 8> suffix{0xb2, 0x1a, 0x84, 0, 1, 0, 0, 0};
     if (current[crc] && current[crc]->size() == 20 && installed[crc] && installed[crc]->size() == 28

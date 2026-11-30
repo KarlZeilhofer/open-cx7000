@@ -3,10 +3,12 @@
 #include "cx7000/bootstrap_sd.hpp"
 #include "cx7000/boot_map.hpp"
 #include "cx7000/boot_deploy.hpp"
+#include "cx7000/boot_seed_config.hpp"
 #include "cx7000/io_compiler.hpp"
 #include "cx7000/io_program.hpp"
 #include "cx7000/native_profile.hpp"
 #include "cx7000/project.hpp"
+#include "cx7000/sketch_module.hpp"
 #include "deployment_lock.hpp"
 
 #include <algorithm>
@@ -22,6 +24,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <sys/file.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -69,6 +72,9 @@ void help()
         << "open-cx7000 sketch-compile IPv4 SOURCE.cpp PROJECTS_DIR --esi DIR [--local-ams NETID]\n"
         << "open-cx7000 sketch-build REFERENCE_DIR CONFIG.json SOURCE.cpp|- PROJECTS_DIR --esi DIR\n"
         << "open-cx7000 bootstrap-plan --esi DIR VENDOR:PRODUCT:REVISION [...]\n"
+        << "open-cx7000 bootstrap-master-sd SD_ROOT TARGET_AMS NEW_BACKUP_DIR [--replace-project]\n"
+        << "open-cx7000 bootstrap-scan TARGET_IPV4 --esi DIR [--local-ams NETID]\n"
+        << "open-cx7000 bootstrap-generated-sd SD_ROOT CONFIG.json PROJECTS_DIR NEW_BACKUP_DIR --esi DIR [--sketch SOURCE.cpp]\n"
         << "open-cx7000 bootstrap-sd SD_ROOT REFERENCE_DIR CONFIG.json TARGET_IPV4 TARGET_AMS PROJECTS_DIR NEW_BACKUP_DIR --esi DIR\n"
         << "open-cx7000 bootstrap-check TARGET_IPV4 PACKAGE_DIR [local AMS Net ID]\n"
         << "open-cx7000 bootstrap-restore-sd SD_ROOT BACKUP_DIR\n"
@@ -141,16 +147,39 @@ void bootstrap_plan(const std::filesystem::path& catalog, std::span<char* const>
     std::cout << cx7000::export_json(gateway.view(), "127.0.0.1", 1502) << '\n';
 }
 
-void bootstrap_sd(char* const argv[])
+void bootstrap_scan(const cx7000::Device& device, const std::string& local, const std::filesystem::path& catalog)
+{
+    auto bus = cx7000::inspect_bus(device, local);
+    if (bus.master_net_id.empty()) {
+        throw std::runtime_error("ADS port 300 reports no configured EtherCAT master");
+    }
+    if (!bus.physical_count || *bus.physical_count != bus.configured.size()) {
+        throw std::runtime_error("ADS EtherCAT master " + bus.master_net_id
+                                 + " (port 65535) did not provide a complete physical E-bus scan");
+    }
+    auto channels = cx7000::catalog_channels(bus, catalog);
+    cx7000::Gateway gateway(false);
+    gateway.preview(std::move(bus), std::move(channels));
+    std::cout << cx7000::export_json(gateway.view(), "127.0.0.1", 1502) << '\n';
+}
+
+std::filesystem::path project_workspace(const std::filesystem::path& sd, const std::filesystem::path& path)
 {
     namespace fs = std::filesystem;
-    const fs::path sd = argv[2];
     const auto target_directory = fs::canonical(sd);
-    const auto workspace = fs::weakly_canonical(fs::absolute(argv[7]));
+    const auto workspace = fs::weakly_canonical(fs::absolute(path));
     if (std::mismatch(target_directory.begin(), target_directory.end(), workspace.begin(), workspace.end()).first
         == target_directory.end()) {
         throw std::invalid_argument("Select a project directory outside the CX7000 SD card");
     }
+    return workspace;
+}
+
+void bootstrap_sd(char* const argv[])
+{
+    namespace fs = std::filesystem;
+    const fs::path sd = argv[2];
+    const auto workspace = project_workspace(sd, argv[7]);
     in_addr address{};
     if (inet_pton(AF_INET, argv[5], &address) != 1) throw std::invalid_argument("Expected the new CX7000 IPv4 address");
     const auto previous = cx7000::bootstrap_sd_configuration(sd);
@@ -183,6 +212,36 @@ void bootstrap_sd(char* const argv[])
               << "Backup: " << argv[8] << '\n';
 }
 
+void bootstrap_generated_sd(char* const argv[], bool custom)
+{
+    namespace fs = std::filesystem;
+    const fs::path sd = argv[2];
+    const auto workspace = project_workspace(sd, argv[4]);
+    const auto previous = cx7000::bootstrap_sd_configuration(sd);
+    auto plan = cx7000::import_configuration(boot_text(cx7000::read_local_boot_file(argv[3])));
+    const auto seed = cx7000::build_master_seed_config(plan.bus.controller.net_id);
+    if (!previous || boot_text(*previous) != seed) {
+        throw std::runtime_error("The SD configuration does not match the scan-only project for this target AMS Net ID");
+    }
+    if (plan.bus.configured.empty()) {
+        throw std::runtime_error("The experimental gateway build requires at least one E-bus terminal in the scan");
+    }
+    const auto master = plan.bus.controller.net_id.substr(0, plan.bus.controller.net_id.size() - 4) + ".2.1";
+    if (plan.bus.master_net_id != master) {
+        throw std::runtime_error("The plan must be exported by bootstrap-scan from the target EtherCAT master");
+    }
+    const auto source = custom ? cx7000::read_local_boot_file(argv[9]) : cx7000::BootBytes{};
+    cx7000::IoProgram compiler(workspace, argv[7]);
+    compiler.compile_from_seed(plan, custom ? std::optional(boot_text(source)) : std::nullopt);
+    const auto package = workspace / compiler.status(plan).build_id;
+    const cx7000::BootSnapshot candidate{cx7000::read_local_boot_pair(package),
+        cx7000::read_local_boot_file(package / "CurrentConfig.xml"), {}};
+    const BootSignals signals;
+    cx7000::install_bootstrap_sd(sd, candidate, argv[5], &previous, boot_checkpoint);
+    std::cout << "Experimental generated PLC project installed on SD. Package: " << package.string() << '\n'
+              << "Backup: " << argv[5] << '\n';
+}
+
 void bootstrap_check(const cx7000::Device& device, const std::string& local,
                      const std::filesystem::path& package)
 {
@@ -208,15 +267,27 @@ void bootstrap_check(const cx7000::Device& device, const std::string& local,
             throw std::runtime_error(position + " has not reached OP (AL status " + std::to_string(actual.state) + ")");
         }
     }
-    const cx7000::OutputReceiver receiver(device, local, cx7000::boot_configuration_tag(boot_text(config)));
+    const auto info = cx7000::inspect_sketch_module(cx7000::read_local_boot_file(package / "module.bin"));
+    const bool custom = info.mode == cx7000::ProcessProgramMode::sketch;
+    const cx7000::OutputReceiver receiver(device, local, cx7000::boot_configuration_tag(boot_text(config)), custom);
     const auto status = receiver.status();
     const auto layout = cx7000::process_image_layout(plan.channels);
-    if (!status.extended || status.kind != cx7000::ProgramKind::io
+    const auto kind = custom ? cx7000::ProgramKind::sketch : cx7000::ProgramKind::io;
+    if (!status.extended || status.kind != kind || status.fault
         || status.input_image.size() != layout.input_bytes || status.output_image.size() != layout.output_bytes
-        || std::any_of(status.output_image.begin(), status.output_image.end(), [](auto byte) { return byte != 0; })) {
-        throw std::runtime_error("Expected the extended I/O receiver with a zero output image before activation");
+        || (!custom && std::any_of(status.output_image.begin(), status.output_image.end(), [](auto byte) { return byte != 0; }))) {
+        throw std::runtime_error("The PLC program or process image differs from the generated package (fault "
+                                 + std::to_string(status.fault) + ")");
     }
-    std::cout << "PLC RUN, " << bus.configured.size() << " E-bus terminals in OP, boot configuration and zero output image verified.\n";
+    if (custom) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto next = receiver.status();
+        if (!status.running || !next.running || next.fault || next.acknowledged == status.acknowledged) {
+            throw std::runtime_error("The standalone program did not confirm new PLC cycles");
+        }
+    }
+    std::cout << "PLC RUN, " << bus.configured.size() << " E-bus terminals in OP, boot configuration and "
+              << (custom ? "standalone program cycles" : "zero output image") << " verified.\n";
 }
 }
 
@@ -233,6 +304,34 @@ int main(int argc, char** argv)
                 throw std::invalid_argument("Invalid bootstrap-plan arguments. Run with --help");
             }
             bootstrap_plan(argv[3], {argv + 4, static_cast<std::size_t>(argc - 4)});
+            return 0;
+        }
+        if (command == "bootstrap-master-sd") {
+            if (argc != 5 && (argc != 6 || std::string_view(argv[5]) != "--replace-project")) {
+                throw std::invalid_argument("Invalid bootstrap-master-sd arguments. Run with --help");
+            }
+            const auto configuration = cx7000::build_master_seed_config(argv[3]);
+            const BootSignals signals;
+            cx7000::install_master_seed_sd(argv[2], configuration, argv[4], argc == 6, boot_checkpoint);
+            std::cout << "Experimental EtherCAT master configuration installed on SD. Backup: " << argv[4] << '\n';
+            return 0;
+        }
+        if (command == "bootstrap-scan") {
+            if ((argc != 5 && argc != 7) || std::string_view(argv[3]) != "--esi"
+                || (argc == 7 && std::string_view(argv[5]) != "--local-ams")) {
+                throw std::invalid_argument("Invalid bootstrap-scan arguments. Run with --help");
+            }
+            const auto device = discover_selected(argv[2]);
+            const auto local = argc == 7 ? std::string(argv[6]) : cx7000::local_ipv4(device.address) + ".1.1";
+            bootstrap_scan(device, local, argv[4]);
+            return 0;
+        }
+        if (command == "bootstrap-generated-sd") {
+            if ((argc != 8 && argc != 10) || std::string_view(argv[6]) != "--esi"
+                || (argc == 10 && std::string_view(argv[8]) != "--sketch")) {
+                throw std::invalid_argument("Invalid bootstrap-generated-sd arguments. Run with --help");
+            }
+            bootstrap_generated_sd(argv, argc == 10);
             return 0;
         }
         if (command == "bootstrap-sd") {
