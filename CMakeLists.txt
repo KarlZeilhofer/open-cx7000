@@ -28,7 +28,7 @@ target_compile_features(cx7000_boot_image PUBLIC cxx_std_20)
 target_compile_options(cx7000_boot_image PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(cx7000_boot_image PRIVATE OpenSSL::Crypto)
 
-add_library(cx7000_core STATIC src/discovery.cpp src/ads.cpp src/boot_deploy.cpp src/boot_map.cpp src/native_profile.cpp src/native_topology.cpp src/native_startup_templates.cpp src/native_retain_config.cpp src/esi.cpp src/gateway.cpp src/io_program.cpp src/modbus.cpp src/sketch_export.cpp src/project.cpp)
+add_library(cx7000_core STATIC src/discovery.cpp src/ads.cpp src/boot_deploy.cpp src/boot_map.cpp src/bootstrap_config.cpp src/bootstrap_sd.cpp src/native_profile.cpp src/native_topology.cpp src/native_startup_templates.cpp src/native_retain_config.cpp src/esi.cpp src/gateway.cpp src/io_program.cpp src/modbus.cpp src/sketch_export.cpp src/project.cpp)
 target_include_directories(cx7000_core PUBLIC include PRIVATE "${RAPIDJSON_INCLUDE_DIR}")
 target_compile_features(cx7000_core PUBLIC cxx_std_20)
 target_compile_options(cx7000_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -52,6 +52,14 @@ if(BUILD_TESTING)
     add_executable(cx7000_project_test tests/project.cpp)
     target_link_libraries(cx7000_project_test PRIVATE cx7000_core)
     add_test(NAME project_import COMMAND cx7000_project_test)
+
+    add_executable(cx7000_bootstrap_config_test tests/bootstrap_config.cpp)
+    target_link_libraries(cx7000_bootstrap_config_test PRIVATE cx7000_core)
+    add_test(NAME bootstrap_config COMMAND cx7000_bootstrap_config_test)
+
+    add_executable(cx7000_bootstrap_sd_test tests/bootstrap_sd.cpp)
+    target_link_libraries(cx7000_bootstrap_sd_test PRIVATE cx7000_core)
+    add_test(NAME bootstrap_sd COMMAND cx7000_bootstrap_sd_test)
 
     add_executable(cx7000_native_retain_config_test tests/native_retain_config.cpp)
     target_link_libraries(cx7000_native_retain_config_test PRIVATE cx7000_core)

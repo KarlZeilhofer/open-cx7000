@@ -61,6 +61,9 @@ std::optional<std::string> unavailable(const View& view)
 {
     if (view.simulated || view.bus.controller.net_id.empty()) return "Zuerst einen CX7000 auswählen und den E-Bus scannen.";
     if (view.active) return "Vor dem Kompilieren oder Hochladen die aktive Konfiguration deaktivieren.";
+    if (view.bus.master_net_id.empty() && !view.bus.physical_count) {
+        return "Kein konfigurierter E-Bus-Master. Einen neuen CX7000 zuerst mit bootstrap-sd einrichten (siehe README).";
+    }
     if (view.bus.local_net_id.empty() || !view.bus.physical_count || *view.bus.physical_count != view.bus.configured.size()) {
         return "Ein bestätigter physischer E-Bus-Scan ist erforderlich.";
     }

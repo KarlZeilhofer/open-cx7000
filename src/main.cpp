@@ -1,12 +1,19 @@
 #include "cx7000/web.hpp"
+#include "cx7000/bootstrap_config.hpp"
+#include "cx7000/bootstrap_sd.hpp"
 #include "cx7000/boot_map.hpp"
 #include "cx7000/boot_deploy.hpp"
+#include "cx7000/io_compiler.hpp"
 #include "cx7000/io_program.hpp"
+#include "cx7000/native_profile.hpp"
 #include "cx7000/project.hpp"
 #include "deployment_lock.hpp"
 
+#include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <fcntl.h>
 #include <fstream>
@@ -61,6 +68,10 @@ void help()
         << "open-cx7000 sketch-stop IPv4 [local AMS Net ID]\n"
         << "open-cx7000 sketch-compile IPv4 SOURCE.cpp PROJECTS_DIR --esi DIR [--local-ams NETID]\n"
         << "open-cx7000 sketch-build REFERENCE_DIR CONFIG.json SOURCE.cpp|- PROJECTS_DIR --esi DIR\n"
+        << "open-cx7000 bootstrap-plan --esi DIR VENDOR:PRODUCT:REVISION [...]\n"
+        << "open-cx7000 bootstrap-sd SD_ROOT REFERENCE_DIR CONFIG.json TARGET_IPV4 TARGET_AMS PROJECTS_DIR NEW_BACKUP_DIR --esi DIR\n"
+        << "open-cx7000 bootstrap-check TARGET_IPV4 PACKAGE_DIR [local AMS Net ID]\n"
+        << "open-cx7000 bootstrap-restore-sd SD_ROOT BACKUP_DIR\n"
         << "open-cx7000 receiver-tag CurrentConfig.xml\n"
         << "open-cx7000 boot-backup IPv4 NEW_BACKUP_DIR [local AMS Net ID]\n"
         << "open-cx7000 boot-install IPv4 PACKAGE_DIR NEW_BACKUP_DIR [local AMS Net ID]\n"
@@ -78,6 +89,135 @@ cx7000::Device discover_selected(const char* address)
     if (devices.size() != 1) throw std::runtime_error("The selected IPv4 address did not identify exactly one controller");
     return std::move(devices.front());
 }
+
+std::string_view boot_text(const cx7000::BootBytes& bytes)
+{
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+cx7000::BootSnapshot read_reference(const std::filesystem::path& directory)
+{
+    return {cx7000::read_local_boot_pair(directory), cx7000::read_local_boot_file(directory / "CurrentConfig.xml"),
+            cx7000::read_local_boot_file(directory / "Port_851.autostart")};
+}
+
+cx7000::Identity planned_identity(std::string_view spec)
+{
+    std::array<std::uint32_t, 3> fields{};
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto separator = spec.find(':');
+        auto number = spec.substr(0, separator);
+        const bool hexadecimal = number.starts_with("0x") || number.starts_with("#x");
+        if (hexadecimal) number.remove_prefix(2);
+        if (number.empty() || (separator == std::string_view::npos) != (i + 1 == fields.size())) {
+            throw std::invalid_argument("Expected a terminal identity as VENDOR:PRODUCT:REVISION");
+        }
+        const auto end = number.data() + number.size();
+        const auto parsed = std::from_chars(number.data(), end, fields[i], hexadecimal ? 16 : 10);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::invalid_argument("Invalid terminal identity: " + std::string(number));
+        if (separator != std::string_view::npos) spec.remove_prefix(separator + 1);
+    }
+    return {fields[0], fields[1], fields[2]};
+}
+
+void bootstrap_plan(const std::filesystem::path& catalog, std::span<char* const> specifications)
+{
+    cx7000::Bus bus;
+    bus.local_net_id = "127.0.0.1.1.1";
+    bus.physical_count = specifications.size();
+    std::vector<cx7000::Identity> identities;
+    for (const auto* specification : specifications) identities.push_back(planned_identity(specification));
+    const auto profiles = cx7000::load_native_profiles(catalog, identities);
+    for (std::size_t i = 0; i < profiles.size(); ++i) {
+        cx7000::Terminal terminal;
+        terminal.position = i + 1;
+        terminal.station = 1000 + terminal.position;
+        terminal.identity = identities[i];
+        terminal.model = profiles[i].model;
+        bus.configured.push_back(std::move(terminal));
+    }
+    cx7000::Gateway gateway(false);
+    gateway.preview(std::move(bus), cx7000::native_profile_channels(profiles));
+    std::cout << cx7000::export_json(gateway.view(), "127.0.0.1", 1502) << '\n';
+}
+
+void bootstrap_sd(char* const argv[])
+{
+    namespace fs = std::filesystem;
+    const fs::path sd = argv[2];
+    const auto target_directory = fs::canonical(sd);
+    const auto workspace = fs::weakly_canonical(fs::absolute(argv[7]));
+    if (std::mismatch(target_directory.begin(), target_directory.end(), workspace.begin(), workspace.end()).first
+        == target_directory.end()) {
+        throw std::invalid_argument("Select a project directory outside the CX7000 SD card");
+    }
+    in_addr address{};
+    if (inet_pton(AF_INET, argv[5], &address) != 1) throw std::invalid_argument("Expected the new CX7000 IPv4 address");
+    const auto previous = cx7000::bootstrap_sd_configuration(sd);
+    auto reference = read_reference(argv[3]);
+    const auto rebound = cx7000::rebind_boot_configuration(boot_text(reference.config), argv[6]);
+    auto plan = cx7000::import_configuration(boot_text(cx7000::read_local_boot_file(argv[4])));
+    plan.bus.controller.address = argv[5];
+    plan.bus.controller.net_id = argv[6];
+    plan.bus.controller.name = "CX7000";
+    plan.bus.local_net_id = "127.0.0.1.1.1";
+    // Both the new PLC runtime and the planned E-bus master belong to this target.
+    plan.bus.master_net_id = plan.bus.controller.net_id.substr(0, plan.bus.controller.net_id.size() - 4) + ".2.1";
+    reference.config.assign(rebound.begin(), rebound.end());
+    if (previous && !cx7000::is_factory_boot_configuration(boot_text(*previous))) {
+        try {
+            cx7000::verify_io_configuration_replacement(rebound, boot_text(*previous));
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("The SD card has a different TwinCAT project: ") + error.what());
+        }
+        reference.config = *previous;
+    }
+    cx7000::IoProgram compiler(workspace, argv[10]);
+    compiler.compile_from_reference(plan, reference, std::nullopt);
+    const auto package = fs::absolute(workspace) / compiler.status(plan).build_id;
+    const cx7000::BootSnapshot candidate{cx7000::read_local_boot_pair(package),
+        cx7000::read_local_boot_file(package / "CurrentConfig.xml"), {}};
+    const BootSignals signals;
+    cx7000::install_bootstrap_sd(sd, candidate, argv[8], &previous, boot_checkpoint);
+    std::cout << "First boot project installed on SD. Package: " << package.string() << '\n'
+              << "Backup: " << argv[8] << '\n';
+}
+
+void bootstrap_check(const cx7000::Device& device, const std::string& local,
+                     const std::filesystem::path& package)
+{
+    const auto plan = cx7000::import_configuration(boot_text(cx7000::read_local_boot_file(package / "config.json")));
+    if (plan.bus.controller.net_id != device.net_id) throw std::invalid_argument("First boot package belongs to a different CX7000");
+    const auto config = cx7000::read_local_boot_file(package / "CurrentConfig.xml");
+    if (cx7000::read_boot_configuration(device, local) != boot_text(config)) {
+        throw std::runtime_error("The controller boot configuration differs from the first boot package");
+    }
+    const auto bus = cx7000::inspect_bus(device, local);
+    if (bus.master_net_id != plan.bus.master_net_id || bus.physical_count != plan.bus.physical_count
+        || bus.configured.size() != plan.bus.configured.size()) {
+        throw std::runtime_error("The running E-bus master or physical terminal count differs from the planned configuration");
+    }
+    for (std::size_t i = 0; i < bus.configured.size(); ++i) {
+        const auto& actual = bus.configured[i];
+        const auto& expected = plan.bus.configured[i];
+        const auto position = "E-bus position " + std::to_string(i + 1) + " (" + expected.model + ")";
+        if (actual.identity != expected.identity || actual.position != expected.position || actual.station != expected.station) {
+            throw std::runtime_error(position + " differs from the planned identity or station address");
+        }
+        if ((actual.state & 0x1f) != 8) {
+            throw std::runtime_error(position + " has not reached OP (AL status " + std::to_string(actual.state) + ")");
+        }
+    }
+    const cx7000::OutputReceiver receiver(device, local, cx7000::boot_configuration_tag(boot_text(config)));
+    const auto status = receiver.status();
+    const auto layout = cx7000::process_image_layout(plan.channels);
+    if (!status.extended || status.kind != cx7000::ProgramKind::io
+        || status.input_image.size() != layout.input_bytes || status.output_image.size() != layout.output_bytes
+        || std::any_of(status.output_image.begin(), status.output_image.end(), [](auto byte) { return byte != 0; })) {
+        throw std::runtime_error("Expected the extended I/O receiver with a zero output image before activation");
+    }
+    std::cout << "PLC RUN, " << bus.configured.size() << " E-bus terminals in OP, boot configuration and zero output image verified.\n";
+}
 }
 
 int main(int argc, char** argv)
@@ -88,6 +228,35 @@ int main(int argc, char** argv)
             return 0;
         }
         const std::string_view command = argv[1];
+        if (command == "bootstrap-plan") {
+            if (argc < 5 || argc > 4100 || std::string_view(argv[2]) != "--esi") {
+                throw std::invalid_argument("Invalid bootstrap-plan arguments. Run with --help");
+            }
+            bootstrap_plan(argv[3], {argv + 4, static_cast<std::size_t>(argc - 4)});
+            return 0;
+        }
+        if (command == "bootstrap-sd") {
+            if (argc != 11 || std::string_view(argv[9]) != "--esi") {
+                throw std::invalid_argument("Invalid bootstrap-sd arguments. Run with --help");
+            }
+            bootstrap_sd(argv);
+            return 0;
+        }
+        if (command == "bootstrap-check") {
+            if (argc != 4 && argc != 5) throw std::invalid_argument("Invalid bootstrap-check arguments. Run with --help");
+            const auto device = discover_selected(argv[2]);
+            const auto local = argc == 5 ? argv[4] : cx7000::local_ipv4(device.address) + ".1.1";
+            const cx7000::detail::DeploymentLock lock(device.net_id);
+            bootstrap_check(device, local, argv[3]);
+            return 0;
+        }
+        if (command == "bootstrap-restore-sd") {
+            if (argc != 4) throw std::invalid_argument("Invalid bootstrap-restore-sd arguments. Run with --help");
+            const BootSignals signals;
+            cx7000::restore_bootstrap_sd(argv[2], argv[3], boot_checkpoint);
+            std::cout << "SD boot project restored.\n";
+            return 0;
+        }
         if (command == "sketch-build" && argc >= 6) {
             std::filesystem::path catalog;
             for (int i = 6; i < argc; i += 2) {
@@ -96,9 +265,7 @@ int main(int argc, char** argv)
             }
             const auto config = cx7000::read_local_boot_file(argv[3]);
             const auto plan = cx7000::import_configuration({reinterpret_cast<const char*>(config.data()), config.size()});
-            const std::filesystem::path reference(argv[2]);
-            const cx7000::BootSnapshot saved{cx7000::read_local_boot_pair(reference),
-                cx7000::read_local_boot_file(reference / "CurrentConfig.xml"), cx7000::read_local_boot_file(reference / "Port_851.autostart")};
+            const auto saved = read_reference(argv[2]);
             const auto source = std::string_view(argv[4]) == "-" ? cx7000::BootBytes{} : cx7000::read_local_boot_file(argv[4]);
             const std::optional<std::string_view> sketch = std::string_view(argv[4]) == "-" ? std::nullopt
                 : std::optional<std::string_view>{{reinterpret_cast<const char*>(source.data()), source.size()}};

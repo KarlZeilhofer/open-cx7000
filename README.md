@@ -76,6 +76,76 @@ die Modbus-Byte-Reihenfolge. Acht-Bit-Werte liegen im unteren Byte.
 Schreibzugriffe müssen sämtliche Wörter des Zielwerts gemeinsam liefern.
 Die vollständige Zuordnung steht im JSON-Export.
 
+## Erstinstallation auf einem CX7000 ohne SPS-Bootprojekt
+
+Mit `bootstrap-sd` lässt sich ein neuer Controller unter Linux mit einem
+I/O-Gateway einrichten, wenn `Port_851.app` und `Port_851.crc` auf seiner SD
+fehlen. Die native TwinCAT-Laufzeit muss auf der Karte vorhanden sein. Der
+erste Build benötigt zwei lokal bereitgestellte Eingaben.
+
+- Eine kompatible Bootreferenz von einem funktionierenden Open-CX7000-Aufbau
+  mit demselben CX7000-Firmwarestand. `boot-backup` speichert dafür das
+  passende APP/CRC-Paar, `CurrentConfig.xml` und den leeren Autostart-Marker
+  in einem neuen Verzeichnis. Ein beliebiges TwinCAT-Programm eignet sich
+  wegen der benötigten PLC-Task- und Speicherstruktur nicht als Referenz.
+- Eine `config.json` aus einem Scan oder einem vorhandenen Open-CX7000-Build
+  mit genau der **Klemmenreihenfolge, Revision und PDO-Auswahl** des Zielaufbaus.
+  Bei einer Werkskonfiguration fehlt der konfigurierte EtherCAT-Master für
+  den ersten Online-Scan. Daher dient dieser Export zunächst als I/O-Plan.
+  Die Seriennummern der einzelnen Klemmen dürfen abweichen.
+
+Für einen neuen Strang kannst du den Plan auch direkt aus den ESI-Identitäten
+in physischer Reihenfolge erzeugen. Dabei gelten die Standard-PDOs der
+angegebenen Revisionen. Das folgende Beispiel beschreibt genau eine
+EL1004 mit der ESI-Revision `0x00120000`.
+
+```sh
+open-cx7000 bootstrap-plan --esi ESI_ORDNER 2:0x03ec3052:0x00120000 > config.json
+```
+
+Die Erstinstallation unterstützt die dokumentierten linearen E-Bus-Aufbauten
+mit mindestens einer Klemme und einem TwinCAT-Systemstart in RUN.
+
+Ermittle IPv4-Adresse und AMS Net ID des **Zielgeräts** im LAN mit
+`open-cx7000 discover`, bevor du es ausschaltest. Mounte seine Karte oder
+eine vollständige Kopie davon unter Linux. Der Pfad in `SD_ROOT` beginnt
+mit dem Verzeichnis, in dem `CX7000Loader.bin` liegt. Projektordner und
+Sicherung liegen auf dem Linux-Rechner.
+
+```sh
+open-cx7000 boot-backup REFERENZ_CX_IPV4 REFERENZ_ORDNER
+open-cx7000 bootstrap-sd SD_ROOT REFERENZ_ORDNER config.json \
+  ZIEL_IPV4 ZIEL_AMS_NET_ID PROJEKT_ORDNER NEUER_SICHERUNGSORDNER \
+  --esi ESI_ORDNER
+```
+
+Der Befehl prüft die Referenz, setzt die unterstützten AMS-Felder auf das
+Zielgerät und baut das Gateway mit dem I/O-Plan. Er sichert den Ausgangsstand
+der Karte und installiert das neue Bootprojekt mit Autostart. Die
+gerätebezogenen Netzwerk-, Lizenz- und Zertifikatsdateien stammen weiterhin
+von der Zielkarte. Eine vorhandene PLC-Anwendung, ein unvollständiges
+APP/CRC-Paar oder eine fremde aktive TwinCAT-Konfiguration lösen einen
+Abbruch aus.
+
+Hänge die SD aus und starte den CX7000. Richte bei Bedarf die ADS-Route mit
+`open-cx7000 route ZIEL_IPV4` ein. Prüfe dann den ausgegebenen Paketordner,
+bevor du das Gateway aktivierst.
+
+```sh
+open-cx7000 bootstrap-check ZIEL_IPV4 PAKET_ORDNER
+```
+
+Die Prüfung liest PLC `RUN`, die Konfiguration, die Klemmen in `OP` und das
+Ausgangsabbild mit Nullwerten über ADS. Danach kannst du den CX7000 in der
+WebUI scannen, `Activate` wählen oder wie gewohnt eine neue I/O-SPS oder
+einen eigenen Sketch bauen. Bei fehlgeschlagenem Erststart hängst du die
+Karte wieder unter Linux ein und stellst ihre Bootdateien aus der Sicherung
+wieder her.
+
+```sh
+open-cx7000 bootstrap-restore-sd SD_ROOT SICHERUNGSORDNER
+```
+
 ## Minimalaufbau mit einem echten CX7000
 
 1. Den CX7000 mit 24 V DC versorgen. Die Anschlüsse für CPU (`Us`) und
