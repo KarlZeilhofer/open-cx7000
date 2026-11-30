@@ -69,7 +69,8 @@ class Server {
 public:
     using Expectation = std::function<Bytes(const Bytes&)>;
 
-    explicit Server(std::vector<Expectation> requests) : requests_(std::move(requests))
+    explicit Server(std::vector<Expectation> requests, unsigned system_state = 5, bool expect_plc = true)
+        : requests_(std::move(requests)), system_state_(system_state), expect_plc_(expect_plc)
     {
         listener_ = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         check(listener_ >= 0, "Cannot create fake ADS socket");
@@ -150,12 +151,13 @@ private:
             if (next_ < requests_.size()) {
                 response = requests_[next_++](request);
             } else if (command == 4 && (port == 851 || port == 10000)) {
+                check(port != 851 || expect_plc_, "System-only recovery polled the absent PLC");
                 if (reset_connection_) {
                     check(connection != reset_connection_, "ADS polling reused the connection from before reset");
                     ++post_reset_connections_;
                 }
                 append(response, 0, 4);
-                append(response, 5, 2); // ADSSTATE_RUN
+                append(response, port == 10000 ? system_state_ : 5, 2);
                 append(response, 7, 2); // device state preserved by reset
             } else if (command == 5 && port == 10000) {
                 check(little(request, 32, 2) == 2 && little(request, 34, 2) == 7,
@@ -185,6 +187,8 @@ private:
     std::atomic<bool> stopping_{};
     std::thread worker_;
     std::vector<Expectation> requests_;
+    unsigned system_state_;
+    bool expect_plc_;
     std::size_t next_{};
     unsigned reset_connection_{}, post_reset_connections_{};
     std::string error_;
@@ -206,59 +210,85 @@ Server::Expectation file_request(unsigned group, unsigned flags_or_handle, unsig
         return response;
     };
 }
+
+void test_file_operations_and_run()
+{
+    const auto rejects = [](auto action, const std::string& expected) {
+        try { action(); }
+        catch (const std::exception& error) {
+            check(std::string(error.what()).find(expected) != std::string::npos, "ADS error omitted: " + expected);
+            return;
+        }
+        throw std::runtime_error("Expected ADS failure: " + expected);
+    };
+    const std::string source = R"(TwinCAT\3.1\Boot\OpenCX-test.tmp)";
+    const std::string target = R"(TwinCAT\3.1\Boot\Plc\Port_851.app)";
+    const std::string missing = R"(TwinCAT\3.1\Boot\missing.tmp)";
+    const Bytes content{1, 2, 3};
+    auto rename_payload = text(source);
+    rename_payload.push_back(0);
+    const auto destination = text(target);
+    rename_payload.insert(rename_payload.end(), destination.begin(), destination.end());
+    rename_payload.push_back(0);
+    const auto rename_request = file_request(132, 0x10180, 0, rename_payload);
+    Server server({
+        file_request(120, 81, 4, text(source), {1, 0, 0, 0}), // READ|BINARY|ENSURE_DIR
+        file_request(122, 1, 2048, {}, content),
+        file_request(122, 1, 2048, {}),
+        file_request(121, 1, 0, {}),
+        file_request(120, 90, 4, text(source), {2, 0, 0, 0}), // WRITE|PLUS|BINARY|ENSURE_DIR
+        file_request(123, 2, 0, content),
+        file_request(121, 2, 0, {}),
+        [=](const Bytes& request) {
+            // SD overwrite renames can take longer than a 500 ms state poll.
+            std::this_thread::sleep_for(std::chrono::milliseconds(650));
+            return rename_request(request); // generic path + directory + overwrite
+        },
+        file_request(131, 129, 0, text(source)),       // READ|ENABLE_DIR
+        file_request(120, 81, 4, text(missing), {}, 1804),
+        file_request(120, 81, 4, text(missing), {}, 1804),
+        file_request(120, 81, 4, text(source), {3, 0, 0, 0}),
+        file_request(122, 3, 2048, {}),
+        file_request(121, 3, 0, {}),
+        file_request(120, 81, 4, text(source), {}, 1827), // ACCESSDENIED
+        file_request(120, 81, 4, text(source), {4, 0, 0, 0}),
+        file_request(122, 4, 2048, {}, {}, 1804),      // read error, not file absence
+        file_request(121, 4, 0, {})
+    });
+    {
+        auto transport = cx7000::connect_boot_transport({"127.0.0.2", "1.2.3.4.5.6", "Fake ADS controller"}, "192.0.2.10.1.1");
+        check(transport->read(source) == content, "ADS file content was not returned");
+        transport->write(source, content);
+        transport->rename(source, target);
+        transport->remove(source);
+        rejects([&] { transport->read(missing); }, missing);
+        check(!transport->read_if_exists(missing), "A missing remote file appeared to exist");
+        check(transport->read_if_exists(source) == Bytes{}, "An empty remote file appeared to be missing");
+        rejects([&] { transport->read_if_exists(source); }, "ADS 0x723");
+        rejects([&] { transport->read_if_exists(source); }, "ADS 0x70c");
+        transport->require_run();
+        transport->restart_and_wait_run();
+    }
+    server.finish();
+}
+
+void test_config_restart_without_plc()
+{
+    Server server({}, 15, false); // ADSSTATE_CONFIG on system port, no PLC task.
+    {
+        auto transport = cx7000::connect_boot_transport({"127.0.0.2", "1.2.3.4.5.6", "Fake ADS controller"}, "192.0.2.10.1.1");
+        transport->restart_and_wait_system();
+    }
+    server.finish();
+}
+
 }
 
 int main()
 {
     try {
-        const std::string source = R"(TwinCAT\3.1\Boot\OpenCX-test.tmp)";
-        const std::string target = R"(TwinCAT\3.1\Boot\Plc\Port_851.app)";
-        const std::string missing = R"(TwinCAT\3.1\Boot\missing.tmp)";
-        const Bytes content{1, 2, 3};
-        auto rename_payload = text(source);
-        rename_payload.push_back(0);
-        const auto destination = text(target);
-        rename_payload.insert(rename_payload.end(), destination.begin(), destination.end());
-        rename_payload.push_back(0);
-        const auto rename_request = file_request(132, 0x10180, 0, rename_payload);
-        Server server({
-            file_request(120, 81, 4, text(source), {1, 0, 0, 0}), // READ|BINARY|ENSURE_DIR
-            file_request(122, 1, 2048, {}, content),
-            file_request(122, 1, 2048, {}),
-            file_request(121, 1, 0, {}),
-            file_request(120, 90, 4, text(source), {2, 0, 0, 0}), // WRITE|PLUS|BINARY|ENSURE_DIR
-            file_request(123, 2, 0, content),
-            file_request(121, 2, 0, {}),
-            [=](const Bytes& request) {
-                // SD overwrite renames can take longer than a 500 ms state poll.
-                std::this_thread::sleep_for(std::chrono::milliseconds(650));
-                return rename_request(request); // generic path + directory + overwrite
-            },
-            file_request(131, 129, 0, text(source)),       // READ|ENABLE_DIR
-            file_request(120, 81, 4, text(missing), {}, 1804),
-            file_request(120, 81, 4, text(source), {3, 0, 0, 0}),
-            file_request(122, 3, 2048, {}),
-            file_request(121, 3, 0, {})
-        });
-        {
-            auto transport = cx7000::connect_boot_transport({"127.0.0.2", "1.2.3.4.5.6", "Fake ADS controller"}, "192.0.2.10.1.1");
-            check(transport->read(source) == content, "ADS file content was not returned");
-            transport->write(source, content);
-            transport->rename(source, target);
-            transport->remove(source);
-            bool rejected = false;
-            try { transport->read(missing); }
-            catch (const std::exception& error) {
-                rejected = true;
-                check(std::string(error.what()).find(missing) != std::string::npos,
-                      "File read error omitted the remote path");
-            }
-            check(rejected, "Missing file error was swallowed");
-            check(transport->read(source).empty(), "Reconnection after a file error did not read the expected content");
-            transport->require_run();
-            transport->restart_and_wait_run();
-        }
-        server.finish();
+        test_file_operations_and_run();
+        test_config_restart_without_plc();
         std::cout << "ADS boot transport protocol tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

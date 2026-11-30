@@ -1,4 +1,5 @@
 #include "cx7000/web.hpp"
+#include "cx7000/bootstrap_ads.hpp"
 #include "cx7000/bootstrap_config.hpp"
 #include "cx7000/bootstrap_sd.hpp"
 #include "cx7000/boot_map.hpp"
@@ -72,8 +73,11 @@ void help()
         << "open-cx7000 sketch-compile IPv4 SOURCE.cpp PROJECTS_DIR --esi DIR [--local-ams NETID]\n"
         << "open-cx7000 sketch-build REFERENCE_DIR CONFIG.json SOURCE.cpp|- PROJECTS_DIR --esi DIR\n"
         << "open-cx7000 bootstrap-plan --esi DIR VENDOR:PRODUCT:REVISION [...]\n"
-        << "open-cx7000 bootstrap-master-sd SD_ROOT TARGET_AMS NEW_BACKUP_DIR [--replace-project]\n"
+        << "open-cx7000 bootstrap-master TARGET_IPV4 NEW_BACKUP_DIR [--replace-project] [--local-ams NETID]\n"
         << "open-cx7000 bootstrap-scan TARGET_IPV4 --esi DIR [--local-ams NETID]\n"
+        << "open-cx7000 bootstrap-generated TARGET_IPV4 SCAN.json PROJECTS_DIR NEW_BACKUP_DIR --esi DIR [--sketch SOURCE.cpp] [--local-ams NETID]\n"
+        << "open-cx7000 bootstrap-restore TARGET_IPV4 BACKUP_DIR [local AMS Net ID]\n"
+        << "open-cx7000 bootstrap-master-sd SD_ROOT TARGET_AMS NEW_BACKUP_DIR [--replace-project]\n"
         << "open-cx7000 bootstrap-generated-sd SD_ROOT CONFIG.json PROJECTS_DIR NEW_BACKUP_DIR --esi DIR [--sketch SOURCE.cpp]\n"
         << "open-cx7000 bootstrap-sd SD_ROOT REFERENCE_DIR CONFIG.json TARGET_IPV4 TARGET_AMS PROJECTS_DIR NEW_BACKUP_DIR --esi DIR\n"
         << "open-cx7000 bootstrap-check TARGET_IPV4 PACKAGE_DIR [local AMS Net ID]\n"
@@ -161,6 +165,27 @@ void bootstrap_scan(const cx7000::Device& device, const std::string& local, cons
     cx7000::Gateway gateway(false);
     gateway.preview(std::move(bus), std::move(channels));
     std::cout << cx7000::export_json(gateway.view(), "127.0.0.1", 1502) << '\n';
+}
+
+void bootstrap_master(int argc, char* const argv[])
+{
+    if (argc < 4) throw std::invalid_argument("Invalid bootstrap-master arguments. Run with --help");
+    bool replace = false;
+    std::string local;
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option == "--replace-project" && !replace) replace = true;
+        else if (option == "--local-ams" && local.empty() && i + 1 < argc && argv[i + 1][0]
+            && !std::string_view(argv[i + 1]).starts_with("--")) local = argv[++i];
+        else throw std::invalid_argument("Invalid bootstrap-master option. Run with --help");
+    }
+    const auto device = discover_selected(argv[2]);
+    if (local.empty()) local = cx7000::local_ipv4(device.address) + ".1.1";
+    const BootSignals signals;
+    const cx7000::detail::DeploymentLock lock(device.net_id);
+    const auto transport = cx7000::connect_boot_transport(device, local);
+    cx7000::install_master_seed_ads(*transport, device.net_id, argv[3], replace, boot_checkpoint);
+    std::cout << "Experimental EtherCAT master configuration installed via ADS. Backup: " << argv[3] << '\n';
 }
 
 std::filesystem::path project_workspace(const std::filesystem::path& sd, const std::filesystem::path& path)
@@ -289,6 +314,94 @@ void bootstrap_check(const cx7000::Device& device, const std::string& local,
     std::cout << "PLC RUN, " << bus.configured.size() << " E-bus terminals in OP, boot configuration and "
               << (custom ? "standalone program cycles" : "zero output image") << " verified.\n";
 }
+
+void require_bootstrap_inventory(const cx7000::Bus& expected, const cx7000::Bus& actual)
+{
+    if (actual.controller.address != expected.controller.address || actual.controller.net_id != expected.controller.net_id
+        || actual.master_net_id != expected.master_net_id || !actual.physical_count
+        || actual.physical_count != expected.physical_count || actual.configured.size() != expected.configured.size()) {
+        throw std::runtime_error("The controller, E-bus master or physical terminal count changed. Run bootstrap-scan again");
+    }
+    for (std::size_t i = 0; i < actual.configured.size(); ++i) {
+        const auto& terminal = actual.configured[i];
+        const auto& from_scan = expected.configured[i];
+        if (terminal.position != from_scan.position || terminal.station != from_scan.station
+            || terminal.identity != from_scan.identity || terminal.serial != from_scan.serial) {
+            throw std::runtime_error("E-bus position " + std::to_string(i + 1) + " ("
+                + from_scan.model + ") differs from the saved scan. Run bootstrap-scan again");
+        }
+    }
+}
+
+void bootstrap_generated(int argc, char* const argv[])
+{
+    if (argc < 8) throw std::invalid_argument("Invalid bootstrap-generated arguments. Run with --help");
+    std::filesystem::path catalog, sketch;
+    std::string local;
+    for (int i = 6; i < argc; i += 2) {
+        if (i + 1 == argc || !argv[i + 1][0] || std::string_view(argv[i + 1]).starts_with("--")) {
+            throw std::invalid_argument("Missing bootstrap-generated option value");
+        }
+        const std::string_view option(argv[i]);
+        if (option == "--esi" && catalog.empty()) catalog = argv[i + 1];
+        else if (option == "--sketch" && sketch.empty()) sketch = argv[i + 1];
+        else if (option == "--local-ams" && local.empty()) local = argv[i + 1];
+        else throw std::invalid_argument("Invalid bootstrap-generated option. Run with --help");
+    }
+    if (catalog.empty()) throw std::invalid_argument("Supply an ESI catalog with --esi DIR");
+
+    const auto device = discover_selected(argv[2]);
+    auto plan = cx7000::import_configuration(boot_text(cx7000::read_local_boot_file(argv[3])));
+    if (plan.bus.controller.address != device.address || plan.bus.controller.net_id != device.net_id) {
+        throw std::invalid_argument("The bootstrap-scan file belongs to a different target controller");
+    }
+    const auto master = device.net_id.substr(0, device.net_id.size() - 4) + ".2.1";
+    if (plan.bus.master_net_id != master || plan.bus.configured.empty()) {
+        throw std::invalid_argument("Use bootstrap-scan on the target with at least one E-bus terminal connected");
+    }
+    if (local.empty()) local = cx7000::local_ipv4(device.address) + ".1.1";
+    plan.bus.local_net_id = local;
+
+    const auto workspace = std::filesystem::absolute(argv[4]);
+    const auto source = sketch.empty() ? cx7000::BootBytes{} : cx7000::read_local_boot_file(sketch);
+    cx7000::IoProgram compiler(workspace, catalog);
+    compiler.compile_from_seed(plan, sketch.empty() ? std::nullopt : std::optional(boot_text(source)));
+    const auto package = workspace / compiler.status(plan).build_id;
+    const cx7000::BootSnapshot candidate{cx7000::read_local_boot_pair(package),
+        cx7000::read_local_boot_file(package / "CurrentConfig.xml"), {}};
+    const BootSignals signals;
+    const cx7000::detail::DeploymentLock lock(device.net_id);
+    require_bootstrap_inventory(plan.bus, cx7000::inspect_bus(device, local));
+    {
+        const auto transport = cx7000::connect_boot_transport(device, local);
+        cx7000::install_generated_boot_ads(*transport, device.net_id, candidate, argv[5], boot_checkpoint);
+    }
+    try {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            boot_checkpoint();
+            try {
+                bootstrap_check(device, local, package);
+                break;
+            } catch (const std::exception&) {
+                if (std::chrono::steady_clock::now() >= deadline) throw;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        }
+    } catch (const std::exception& failure) {
+        const std::string reason = failure.what();
+        try {
+            const auto transport = cx7000::connect_boot_transport(device, local);
+            cx7000::restore_bootstrap_ads(*transport, device.net_id, argv[5]);
+        } catch (const std::exception& rollback) {
+            throw std::runtime_error(reason + ". Automatic boot recovery failed: " + rollback.what()
+                                     + ". Backup: " + argv[5]);
+        }
+        throw std::runtime_error(reason + ". Previous boot files restored. Backup: " + argv[5]);
+    }
+    std::cout << "Experimental generated PLC project installed via ADS. Package: " << package.string() << '\n'
+              << "Backup: " << argv[5] << '\n';
+}
 }
 
 int main(int argc, char** argv)
@@ -304,6 +417,25 @@ int main(int argc, char** argv)
                 throw std::invalid_argument("Invalid bootstrap-plan arguments. Run with --help");
             }
             bootstrap_plan(argv[3], {argv + 4, static_cast<std::size_t>(argc - 4)});
+            return 0;
+        }
+        if (command == "bootstrap-master") {
+            bootstrap_master(argc, argv);
+            return 0;
+        }
+        if (command == "bootstrap-generated") {
+            bootstrap_generated(argc, argv);
+            return 0;
+        }
+        if (command == "bootstrap-restore") {
+            if (argc != 4 && argc != 5) throw std::invalid_argument("Invalid bootstrap-restore arguments. Run with --help");
+            const auto device = discover_selected(argv[2]);
+            const auto local = argc == 5 ? argv[4] : cx7000::local_ipv4(device.address) + ".1.1";
+            const BootSignals signals;
+            const cx7000::detail::DeploymentLock lock(device.net_id);
+            const auto transport = cx7000::connect_boot_transport(device, local);
+            cx7000::restore_bootstrap_ads(*transport, device.net_id, argv[3], boot_checkpoint);
+            std::cout << "Previous controller boot files restored via ADS.\n";
             return 0;
         }
         if (command == "bootstrap-master-sd") {

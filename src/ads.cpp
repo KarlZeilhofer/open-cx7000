@@ -389,16 +389,30 @@ public:
 
     BootBytes read(const std::string& path) override
     {
+        auto file = read_if_exists(path);
+        if (!file) throw AdsError("Cannot read controller file " + path, ADSERR_DEVICE_NOTFOUND);
+        return std::move(*file);
+    }
+
+    std::optional<BootBytes> read_if_exists(const std::string& path) override
+    {
         std::scoped_lock lock(ads_router_mutex);
         try {
             connect_locked();
-            const AdsFile file(*device_, path, bhf::ads::FOPEN::READ | bhf::ads::FOPEN::BINARY
-                                               | bhf::ads::FOPEN::ENSURE_DIR);
+            std::optional<AdsFile> file;
+            try {
+                file.emplace(*device_, path, bhf::ads::FOPEN::READ | bhf::ads::FOPEN::BINARY
+                                            | bhf::ads::FOPEN::ENSURE_DIR);
+            } catch (const AdsException& error) {
+                if (error.errorCode != ADSERR_DEVICE_NOTFOUND) throw;
+                device_.reset();
+                return std::nullopt;
+            }
             BootBytes result;
             std::array<std::uint8_t, 2048> chunk{};
             for (;;) {
                 std::uint32_t count = 0;
-                file.Read(chunk.size(), chunk.data(), count);
+                file->Read(chunk.size(), chunk.data(), count);
                 if (count > chunk.size() || result.size() + count > max_file_size) {
                     throw std::runtime_error("Unexpected controller file length: " + path);
                 }
@@ -464,7 +478,11 @@ public:
         require_run_locked();
     }
 
-    void restart_and_wait_run() override
+    void restart_and_wait_run() override { restart(true); }
+    void restart_and_wait_system() override { restart(false); }
+
+private:
+    void restart(bool require_plc)
     {
         {
             std::scoped_lock lock(ads_router_mutex);
@@ -474,7 +492,7 @@ public:
                 device_->SetState(ADSSTATE_RESET, previous.device);
             } catch (const AdsException& error) {
                 // As in upstream adstool, a mode change can outlive the reset
-                // request timeout. The following RUN checks verify its result.
+                // request timeout. The state checks below verify its result.
                 if (error.errorCode != ADSERR_CLIENT_SYNCTIMEOUT) {
                     device_.reset();
                     throw;
@@ -486,11 +504,13 @@ public:
             device_.reset();
         }
         const auto deadline = std::chrono::steady_clock::now() + 10s;
-        std::optional<std::chrono::steady_clock::time_point> running_since;
-        std::string last_error = "The PLC has not entered RUN";
+        std::optional<std::chrono::steady_clock::time_point> ready_since;
+        auto ready_state = ADSSTATE_INVALID;
+        std::string last_error = "No stable ADS state";
         while (std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(100ms);
             try {
+                ADSSTATE state;
                 {
                     std::scoped_lock lock(ads_router_mutex);
                     connect_locked();
@@ -498,13 +518,8 @@ public:
                     // Restore it before any subsequent file read or rollback.
                     device_->SetTimeout(500);
                     try {
-                        const auto system = device_->GetState();
-                        if (system.ads != ADSSTATE_RUN) {
-                            throw std::runtime_error("The controller system service is not in RUN (ADS state "
-                                + std::to_string(static_cast<unsigned>(system.ads)) + ", device state "
-                                + std::to_string(static_cast<unsigned>(system.device)) + ")");
-                        }
-                        require_run_locked();
+                        state = require_system_locked(require_plc);
+                        if (require_plc) require_run_locked();
                     } catch (...) {
                         device_->SetTimeout(file_timeout_ms);
                         throw;
@@ -512,21 +527,22 @@ public:
                     device_->SetTimeout(file_timeout_ms);
                 }
                 const auto now = std::chrono::steady_clock::now();
-                if (!running_since) running_since = now;
-                if (now - *running_since >= 1s) return;
+                if (!ready_since || state != ready_state) ready_since = now;
+                ready_state = state;
+                if (now - *ready_since >= 1s) return;
             } catch (const std::exception& error) {
                 {
                     std::scoped_lock lock(ads_router_mutex);
                     device_.reset();
                 }
-                running_since.reset();
+                ready_since.reset();
                 last_error = error.what();
             }
         }
-        throw std::runtime_error("Controller restart did not reach PLC RUN: " + last_error);
+        throw std::runtime_error(std::string(require_plc ? "Controller restart did not reach PLC RUN: "
+                                                       : "Controller restart did not reach a stable system state: ") + last_error);
     }
 
-private:
     void connect_locked()
     {
         bhf::ads::SetLocalAddress(source_);
@@ -543,6 +559,18 @@ private:
         const auto status = AdsSyncReadStateReqEx(device_->GetLocalPort(), &plc_, &ads_state, &device_state);
         if (status) throw AdsError("Cannot read the PLC state", status);
         if (ads_state != ADSSTATE_RUN) throw std::runtime_error("The ADS PLC port is not in RUN");
+    }
+
+    ADSSTATE require_system_locked(bool require_run) const
+    {
+        const auto system = device_->GetState();
+        if (system.ads != ADSSTATE_RUN && (require_run || system.ads != ADSSTATE_CONFIG)) {
+            throw std::runtime_error(std::string("The controller system service is not in ")
+                + (require_run ? "RUN" : "RUN or CONFIG") + " (ADS state "
+                + std::to_string(static_cast<unsigned>(system.ads)) + ", device state "
+                + std::to_string(static_cast<unsigned>(system.device)) + ")");
+        }
+        return system.ads;
     }
 
     static constexpr std::size_t max_file_size = 32 * 1024 * 1024;

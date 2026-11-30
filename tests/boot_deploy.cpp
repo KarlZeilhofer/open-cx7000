@@ -1,4 +1,7 @@
 #include "cx7000/boot_deploy.hpp"
+#include "cx7000/boot_seed_app.hpp"
+#include "cx7000/boot_seed_config.hpp"
+#include "cx7000/bootstrap_ads.hpp"
 #include "retain_boot_fixture.hpp"
 #include "../src/boot_transaction.hpp"
 
@@ -68,6 +71,12 @@ public:
         return bytes;
     }
 
+    std::optional<BootBytes> read_if_exists(const std::string& path) override
+    {
+        if (!files.contains(path)) return std::nullopt;
+        return read(path);
+    }
+
     void write(const std::string& path, std::span<const std::uint8_t> bytes) override
     {
         ++writes;
@@ -80,7 +89,7 @@ public:
     void rename(const std::string& source, const std::string& destination) override
     {
         ++renames;
-        check(destination == boot_app || destination == boot_crc || destination == boot_config,
+        check(destination == boot_app || destination == boot_crc || destination == boot_config || destination == boot_autostart,
               "Unexpected rename destination");
         if (renames == 1) {
             check(writes == expected_stages && verified.size() == expected_stages,
@@ -116,6 +125,8 @@ public:
         if (after_restart) after_restart();
     }
 
+    void restart_and_wait_system() override { ++system_restarts; }
+
     BootSnapshot snapshot()
     {
         return detail::read_boot_snapshot(*this);
@@ -140,6 +151,7 @@ public:
     std::function<void()> before_run_check;
     std::function<void()> after_restart;
     unsigned reads{}, writes{}, renames{}, removes{}, restarts{}, run_checks{}, restart_failure{};
+    unsigned system_restarts{};
     unsigned expected_stages{4};
     bool corrupt_staging_read{}, cleanup_fails{};
 };
@@ -493,6 +505,86 @@ void crc_normalization_tests()
 
 // Optional local fixture: use the already verified application and compiled
 // receiver kept outside this repository. No manufacturer's bytes are embedded.
+void ads_bootstrap_tests()
+{
+    const TemporaryDirectory root;
+    constexpr auto target = "192.0.2.77.1.1";
+    const auto xml = build_master_seed_config(target);
+    const BootBytes scan_config(xml.begin(), xml.end());
+    {
+        Fake blank;
+        blank.files.clear();
+        blank.expected_stages = 1;
+        const auto backup = root.path / "blank";
+        install_master_seed_ads(blank, target, backup, false);
+        check(blank.files.size() == 1 && blank.files.at(boot_config) == scan_config
+              && blank.system_restarts == 1 && !blank.restarts && !blank.run_checks,
+              "ADS master bootstrap depended on a PLC boot project");
+        rejects([&] { restore_bootstrap_ads(blank, "192.0.2.78.1.1", backup); }, "different controller");
+        restore_bootstrap_ads(blank, target, backup);
+        check(blank.files.empty() && blank.system_restarts == 2, "ADS restore did not restore absence");
+    }
+    {
+        Fake existing;
+        existing.expected_stages = 5;
+        const auto backup = root.path / "existing";
+        rejects([&] { install_master_seed_ads(existing, target, backup, false); }, "--replace-project");
+        check(!existing.writes && !fs::exists(backup), "Existing PLC project was staged without explicit replacement");
+        install_master_seed_ads(existing, target, backup, true);
+        check(existing.files.size() == 1 && existing.files.at(boot_config) == scan_config,
+              "Scan-only stage left an old PLC boot file");
+        restore_bootstrap_ads(existing, target, backup);
+        check(existing.snapshot() == old_boot && !existing.restarts, "ADS rollback did not restore the old PLC project");
+    }
+    {
+        Fake failing;
+        failing.expected_stages = 5;
+        failing.rename_failures = {{1, true}};
+        rejects([&] { install_master_seed_ads(failing, target, root.path / "lost-response", true); },
+                "Previous controller boot files restored");
+        check(failing.snapshot() == old_boot && failing.system_restarts == 1 && failing.stages() == 0,
+              "Lost config rename response did not restore the old boot project");
+    }
+
+    // Transport exercise with a source-generated application and a fabricated
+    // configuration. The actual generated XML is tested independently.
+    auto module = test::retained_module();
+    const auto word = [&](std::size_t offset, std::uint32_t value) {
+        for (unsigned byte = 0; byte < 4; ++byte) module.at(offset + byte) = std::uint8_t(value >> (8 * byte));
+    };
+    constexpr unsigned extension = 244;
+    word(extension + 52, 7);
+    word(extension + 72, 0);
+    word(extension + 112, 0);
+    for (unsigned at = 80; at <= 96; at += 4) word(extension + at, 0);
+    const BootSnapshot next{build_seed_application(BootBytes(0xc4), module), {1, 2, 3}, {}};
+    {
+        Fake master;
+        master.files = {{boot_config, scan_config}};
+        master.expected_stages = 5;
+        master.after_restart = [&] { master.files.at(boot_crc).resize(20); };
+        const auto backup = root.path / "generated";
+        install_generated_boot_ads(master, target, next, backup);
+        check(master.files.at(boot_app) == next.boot.app && master.files.at(boot_config) == next.config
+              && master.files.at(boot_autostart).empty() && master.restarts == 1 && !master.system_restarts,
+              "Generated project did not reach PLC restart with all files in place");
+        restore_bootstrap_ads(master, target, backup);
+        check(master.files.size() == 1 && master.files.at(boot_config) == scan_config && master.system_restarts == 1,
+              "ADS generated project restore did not go back to scan-only");
+    }
+    {
+        Fake failing;
+        failing.files = {{boot_config, scan_config}};
+        failing.expected_stages = 5;
+        failing.restart_failure = 1;
+        rejects([&] { install_generated_boot_ads(failing, target, next, root.path / "failed-plc"); },
+                "Previous controller boot files restored");
+        check(failing.files.size() == 1 && failing.files.at(boot_config) == scan_config
+              && failing.restarts == 1 && failing.system_restarts == 1 && failing.stages() == 0,
+              "Failed PLC start did not restore scan-only boot files");
+    }
+}
+
 void fixture_tests(const fs::path& fixture)
 {
     const auto config = read_local_boot_file(fixture / "CurrentConfig.xml");
@@ -621,6 +713,7 @@ int main(int argc, char** argv)
         configuration_transaction_tests();
         backup_tests();
         crc_normalization_tests();
+        ads_bootstrap_tests();
         if (argc == 2) fixture_tests(argv[1]);
         else if (argc != 1) throw std::runtime_error("Usage: boot_deploy_test [local-fixture-directory]");
         std::cout << "Boot deployment tests passed" << (argc == 2 ? " with local fixture" : "") << '\n';

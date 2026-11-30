@@ -78,66 +78,66 @@ Die vollständige Zuordnung steht im JSON-Export.
 
 ## Experimentelle Inbetriebnahme ohne TwinCAT-Bootreferenz
 
-Dieser Weg erzeugt die Bootdateien unter Linux aus dem Quellcode. Er ist
-für die vorhandene Beckhoff-Runtime des CX7000 mit internem E-Bus gedacht.
+Dieser Weg erzeugt die Bootdateien unter Linux aus dem Quellcode und
+überträgt sie per ADS auf den CX7000. Voraussetzung ist die vorhandene
+Beckhoff-Runtime mit internem E-Bus und eine funktionierende ADS-Route.
 Der Start der erzeugten Dateien und der erste Scan sind am CX7000 noch
-zu bestätigen. Verwende für den Versuch eine Kopie der Ziel-SD und
-bewahre die Originalkarte auf. Beide Sicherungsordner müssen neu sein
-und auf dem Linux-Rechner liegen.
+zu bestätigen. Beide Sicherungsordner müssen neu sein und auf dem
+Linux-Rechner liegen.
 
-1. Ermittle mit `open-cx7000 discover` die IPv4-Adresse und AMS Net ID
-   des Zielgeräts. Schalte es aus und mounte die SD-Kopie. `SD_ROOT` ist
-   das Verzeichnis mit `CX7000Loader.bin`. Für eine Karte mit bestehendem
-   Projekt wie bei Steinhuber verwende `--replace-project`. Auf einer
-   Werkskarte entfällt dieser Schalter.
+1. Ermittle die IPv4-Adresse des Zielgeräts mit `open-cx7000 discover`.
+   Richte bei Bedarf die ADS-Route mit `open-cx7000 route ZIEL_IPV4` ein.
+   Installiere das Bootprojekt für den EtherCAT-Master.
 
    ```sh
-   open-cx7000 bootstrap-master-sd SD_ROOT ZIEL_AMS_NET_ID SICHERUNG_VOR_MASTER --replace-project
+   open-cx7000 bootstrap-master ZIEL_IPV4 SICHERUNG_VOR_MASTER
    ```
 
-   Der Befehl erzeugt nur das Bootprojekt für den EtherCAT-Master. Eine
-   vorhandene PLC-Anwendung wird mitgesichert und auf der SD-Kopie aus
-   dem Bootverzeichnis entfernt.
+   Auf einem bereits projektierten Gerät bestätigt `--replace-project`
+   den Austausch des laufenden Bootprojekts. Der Befehl sichert die
+   bisherige Konfiguration und die PLC-Bootdateien, installiert das
+   Masterprojekt und startet den CX7000 neu.
 
-2. Hänge die Karte aus und starte den CX7000 damit. Richte bei Bedarf
-   die ADS-Route mit `open-cx7000 route ZIEL_IPV4` ein. Lies den Strang
-   über den Master ein. Das Ergebnis enthält die physischen Positionen
-   und genauen ESI-Identitäten in Reihenfolge.
+2. Lies den physischen Strang ein. Der Scan enthält die Positionen und
+   genauen ESI-Identitäten in Reihenfolge.
 
    ```sh
    open-cx7000 bootstrap-scan ZIEL_IPV4 --esi ESI_ORDNER > scan.json
    ```
 
-3. Schalte das Gerät aus und mounte dieselbe Karte wieder. Der nächste
-   Befehl erzeugt aus dem Scan die vollständige I/O-Konfiguration und ein
-   I/O-SPS-Programm mit Watchdog. Für diesen Versuchsaufbau muss der Scan
-   mindestens eine E-Bus-Klemme enthalten.
+3. Erzeuge und installiere anhand des Scans das I/O-SPS-Programm mit
+   Watchdog. Der Versuchsaufbau benötigt mindestens eine E-Bus-Klemme.
 
    ```sh
-   open-cx7000 bootstrap-generated-sd SD_ROOT scan.json PROJEKT_ORDNER SICHERUNG_VOR_SPS --esi ESI_ORDNER
+   open-cx7000 bootstrap-generated ZIEL_IPV4 scan.json PROJEKT_ORDNER SICHERUNG_VOR_SPS --esi ESI_ORDNER
    ```
 
-   Der Befehl gibt den Paketordner aus. Nach dem Einschalten liest die
-   folgende Prüfung das Ergebnis am Gerät aus. Aktiviere das Gateway
-   erst nach erfolgreicher Prüfung.
+   Der Befehl prüft die Klemmen vor der Installation erneut. Nach dem
+   Neustart verifiziert er PLC `RUN`, die Klemmen in `OP` und das
+   Ausgangsabbild mit Nullwerten. Bei einem Fehler versucht er, die
+   vorherigen Bootdateien wiederherzustellen. Die erfolgreiche Prüfung
+   gibt den Paketordner aus. Danach kannst du das Gateway aktivieren.
+   Mit `--sketch PROGRAMM.cpp` lässt sich stattdessen ein eigener
+   Sketch installieren, der beim Booten startet. Spiele dafür zuerst
+   die Sicherung vor der SPS zurück und wiederhole den Scan.
 
-   ```sh
-   open-cx7000 bootstrap-check ZIEL_IPV4 PAKET_ORDNER
-   ```
-
-   Nach erfolgreicher Abnahme des Gateways kannst du in Schritt 3 auch
-   `--sketch PROGRAMM.cpp` ergänzen. Ein eigener Sketch startet beim
-   Booten des CX7000. Spiele dafür zuerst die Sicherung vor der SPS
-   zurück, damit die Karte wieder die Scan-Konfiguration enthält.
-
-Bei Problemen stelle die Bootdateien auf der gemounteten SD-Kopie wieder
-her. Nach Schritt 3 zuerst `SICHERUNG_VOR_SPS` zurückspielen, dann
-`SICHERUNG_VOR_MASTER`. Wenn du nur Schritt 1 ausgeführt hast, genügt
-die erste Sicherung.
+Solange ADS erreichbar ist, übernimmt `bootstrap-restore` die
+Wiederherstellung. Wenn beide Stufen installiert sind, spiele zuerst
+`SICHERUNG_VOR_SPS` und dann `SICHERUNG_VOR_MASTER` zurück.
 
 ```sh
-open-cx7000 bootstrap-restore-sd SD_ROOT SICHERUNGSORDNER
+open-cx7000 bootstrap-restore ZIEL_IPV4 SICHERUNGSORDNER
 ```
+
+Falls ADS ausfällt, schalte den CX7000 aus und stelle seine SD-Kopie
+wieder her oder mounte die Karte für die manuelle Wiederherstellung.
+Kopiere aus `original/` der ADS-Sicherung `CurrentConfig.xml` nach
+`TwinCAT/3.1/Boot/` und die vorhandenen `Port_851.*` nach
+`TwinCAT/3.1/Boot/Plc/`. Entferne dabei nur Dateien, die im
+Abschnitt zum Ausgangsstand in `manifest.txt` als `absent` markiert
+sind. Für eine Inbetriebnahme über die gemountete SD-Karte
+stehen `bootstrap-master-sd`, `bootstrap-generated-sd` und
+`bootstrap-restore-sd` zur Verfügung.
 
 ## Erstinstallation mit lokaler Bootreferenz
 

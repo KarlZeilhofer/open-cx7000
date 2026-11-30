@@ -3,6 +3,7 @@
 #include "cx7000/boot_image.hpp"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -18,11 +19,15 @@ class BootTransport {
 public:
     virtual ~BootTransport() = default;
     virtual BootBytes read(const std::string& path) = 0;
+    // Only an explicit file-not-found response may produce an empty optional.
+    // A readable zero-byte file is still present.
+    virtual std::optional<BootBytes> read_if_exists(const std::string& path) { return read(path); }
     virtual void write(const std::string& path, std::span<const std::uint8_t> bytes) = 0;
     virtual void rename(const std::string& source, const std::string& destination) = 0;
     virtual void remove(const std::string& path) = 0;
     virtual void require_run() = 0;
     virtual void restart_and_wait_run() = 0;
+    virtual void restart_and_wait_system() { restart_and_wait_run(); }
 };
 
 struct BootSnapshot {
