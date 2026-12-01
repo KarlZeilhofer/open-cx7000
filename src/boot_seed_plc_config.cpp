@@ -1,7 +1,9 @@
 #include "boot_seed_plc_config.hpp"
 #include "cx7000/boot_seed_app.hpp"
-#include "cx7000/process_image.hpp"
+#include "cx7000/process_wire.hpp"
 #include "native_objects.hpp"
+
+#include <openssl/evp.h>
 
 #include <array>
 #include <initializer_list>
@@ -42,6 +44,30 @@ Bytes string_bytes(std::string_view text, unsigned trailing_nulls = 0)
     Bytes result;
     append_string(result, text, trailing_nulls);
     return result;
+}
+
+Bytes plc_symbols()
+{
+    constexpr std::string_view name = "OpenCX7000.StatusVersion", type = "UDINT";
+    constexpr unsigned plc_memory_group = 0x4040, ads_uint32 = 19, ads_readonly = 0x20;
+    constexpr auto address = process_image_control_address + offsetof(ProcessRuntimeStatus, version);
+    auto symbol = words({0, plc_memory_group, address, sizeof(std::uint32_t), ads_uint32, ads_readonly});
+    for (auto length : {name.size(), type.size(), std::size_t{0}}) append(symbol, length, 2);
+    append_string(symbol, name, 1);
+    append_string(symbol, type, 2); // Type and empty comment terminators.
+    symbol.resize((symbol.size() + 7) & ~std::size_t{7}, 0);
+    patch(symbol, 0, symbol.size());
+
+    // The version-4 ADS download has a 64-byte header. The table contains one
+    // uncompressed symbol, with neither a datatype table nor dynamic slots.
+    auto download = words({0x00400004, 1, static_cast<unsigned>(symbol.size()), 0, 0, 0, 65001, 0x94, 0, 0, 0, 0});
+    std::array<unsigned char, 16> checksum{};
+    unsigned checksum_size{};
+    require(EVP_Digest(symbol.data(), symbol.size(), checksum.data(), &checksum_size, EVP_md5(), nullptr) == 1
+            && checksum_size == checksum.size(), "could not calculate the PLC symbol table checksum");
+    download.insert(download.end(), checksum.begin(), checksum.end());
+    download.insert(download.end(), symbol.begin(), symbol.end());
+    return download;
 }
 
 void set_object_name(Bytes& bytes, std::string_view name)
@@ -221,6 +247,7 @@ void add_plc_objects(Project& project, unsigned cycle_task)
                 {0x08508019, string_bytes(task_name, 2)}, {0x0850801a, words({cycle_task})},
                 {0x0850801c, words({0x10000})}, {0x08500006, words({bus_link, onboard_link})},
             }));
+    command(project, R"(Init28\IO: Download Symbols)", plc_port, 0xf01c, 0, plc_symbols());
     command(project, R"(Init43\IO: Set State TComObj SAFEOP)", 10, plc_instance, 0x08500009, words({safeop}), 50000);
     command(project, R"(Init45\IO: Set State TComObj SAFEOP OP)", 10, plc_instance, 0x08500009, {}, 50000);
 }
@@ -238,7 +265,7 @@ void add_onboard_io(Project& project, const Bytes& ams, unsigned cycle_task, uns
     auto io_layout = words({onboard_image, onboard_output, onboard_input});
     append(io_layout, onboard_output_bytes, 2);
     append(io_layout, onboard_input_bytes, 2);
-    const auto interface = words({0, 0, 64});
+    const auto interface = words({0, 0, 4});
     io_layout.insert(io_layout.end(), interface.begin(), interface.end());
     command(project, R"(Init10\IO: Create TComObj PREOP)", 10, 3, 0,
             object_record(0x031200e0, onboard, onboard, preop, "CX7028", {
@@ -270,7 +297,7 @@ void add_copy_link(Project& project, unsigned id, unsigned image, unsigned cycle
                 {0x03002031, words({image})}, {0x02001001, words({cycle_ns})}, {0x02001002, words({cycle_priority})},
                 {0x01020062, input}, {0x01020063, {}}, {0x01028066, {0}},
             }));
-    command(project, R"(Init11\IO: Set Para TComObj PREOP)", 10, id, 0x0300a186, {1});
+    command(project, R"(Init11\IO: Set Para TComObj PREOP)", 10, id, 0x0300a106, {1});
 }
 }
 
@@ -297,9 +324,20 @@ std::string add_seed_plc_configuration(std::string_view master_xml, std::string_
     require(drivers && task_count, "incomplete generated E-bus system configuration");
     task_count->SetText(5);
     if (!runtime->FirstChildElement("RequiredTargetVersion")) element(*runtime, "RequiredTargetVersion", "3.1.4021");
-    auto* driver = drivers->InsertNewChildElement("Driver");
-    element(*driver, "Type", 1);
-    element(*driver, "ServiceName", "TcPlc30");
+    const auto insert_driver = [&](std::string_view after, const char* service) {
+        for (auto* existing = drivers->FirstChildElement("Driver"); existing;
+             existing = existing->NextSiblingElement("Driver")) {
+            if (text(existing, "ServiceName") != after) continue;
+            auto* driver = project.document.NewElement("Driver");
+            element(*driver, "Type", 1);
+            element(*driver, "ServiceName", service);
+            drivers->InsertAfterChild(existing, driver);
+            return;
+        }
+        require(false, "missing driver in generated E-bus system configuration");
+    };
+    insert_driver("TcIo", "TcIoDrivers");
+    insert_driver("TcIoEth", "TcPlc30");
 
     auto task = replace(cycle, {{0x01000001, task_metadata(task_name, 0x015e, 23)},
                                 {0x02001002, words({cycle_priority})}});

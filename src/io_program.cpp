@@ -170,7 +170,7 @@ void copy_resources(const fs::path& directory)
                             "include/cx7000/diagnostics.hpp", "include/cx7000/native_services.hpp",
                             "include/cx7000/retain.hpp", "include/cx7000/native_retain.hpp", "include/cx7000/native_spi.hpp",
                             "examples/standalone/sketch_runtime.cpp", "examples/standalone/sketch_module.ld",
-                            "examples/standalone/seed_plc.S", "examples/standalone/seed_plc.ld",
+                            "examples/standalone/seed_plc.S", "examples/standalone/seed_plc.ld", "examples/standalone/seed_plc_task.cpp",
                             "examples/standalone/sketch_trampoline.S", "examples/standalone/native_services.cpp",
                             "examples/standalone/native_retain.cpp", "examples/standalone/native_spi.cpp"}) {
         const fs::path relative(name);
@@ -553,6 +553,7 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
         checkpoint();
         if (!reference.autostart.empty()) throw std::runtime_error("Die Bootreferenz hat einen nicht unterstützten Autostart-Marker.");
         if (!use_seed) verify_boot_replacement(reference.boot, reference.boot);
+        const bool generated = use_seed || boot_is_seed_application(reference.boot);
         const std::string before(reference.config.begin(), reference.config.end());
         std::vector<Identity> identities;
         for (const auto& terminal : current_bus.configured) identities.push_back(terminal.identity);
@@ -631,16 +632,25 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
             arguments.insert(arguments.end(), includes.begin(), includes.end());
             if (!sketch) arguments.push_back("-DCX7000_RUNTIME_IO_RECEIVER");
             run(arguments, directory / "compiler.log", checkpoint);
-            run({compiler, "-mthumb", "-mcpu=cortex-m7", "-mfloat-abi=hard", "-mfpu=fpv5-d16",
+            std::vector<std::string> glue_args{compiler, "-mthumb", "-mcpu=cortex-m7", "-mfloat-abi=hard", "-mfpu=fpv5-d16",
                 "-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none",
-                "-T", (source / "examples/standalone" / (use_seed ? "seed_plc.ld" : "watchdog-reference.ld")).string(),
-                (source / "examples/standalone" / (use_seed ? "seed_plc.S" : "sketch_trampoline.S")).string(),
-                "-o", (directory / "trampoline.elf").string()}, directory / "compiler.log", checkpoint);
+                "-T", (source / "examples/standalone" / (generated ? "seed_plc.ld" : "watchdog-reference.ld")).string(),
+                (source / "examples/standalone" / (generated ? "seed_plc.S" : "sketch_trampoline.S")).string(),
+                "-o", (directory / "trampoline.elf").string()};
+            if (generated) {
+                for (auto flag : {"-std=c++20", "-Os", "-ffreestanding", "-fpie", "-fno-builtin", "-fno-exceptions",
+                                  "-fno-rtti", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
+                                  "-fvisibility=hidden", "-mpic-data-is-text-relative"}) glue_args.emplace_back(flag);
+                glue_args.insert(glue_args.end(), includes.begin(), includes.end());
+                glue_args.push_back((source / "examples/standalone/seed_plc_task.cpp").string());
+            }
+            run(glue_args, directory / "compiler.log", checkpoint);
             run({objcopy, "-j", ".text", "-O", "binary", (directory / "trampoline.elf").string(),
                 (directory / "main.bin").string()}, directory / "compiler.log", checkpoint);
             const auto elf = read_local_boot_file(directory / "sketch.elf");
             ProcessRuntimeOptions options;
             if (inspect_sketch_retain_request(elf).payload_bytes) {
+                if (generated) throw std::runtime_error("Native retain is unavailable in generated PLC applications");
                 const auto retained = compile_native_retain_config(xml);
                 xml = retained.xml;
                 options.retain.object_id = retained.object_id;
@@ -652,7 +662,7 @@ void IoProgram::compile_program(const View& view, std::optional<std::string_view
             module_info = inspect_sketch_module(module);
             write_local_boot_file(directory / "module.bin", module);
             const auto glue = read_local_boot_file(directory / "main.bin");
-            pair = use_seed ? build_seed_application(glue, module) : pack_boot_module(reference.boot, glue, module);
+            pair = generated ? build_seed_application(glue, module) : pack_boot_module(reference.boot, glue, module);
         }
         if (!use_seed) verify_boot_replacement(reference.boot, pair);
         write_local_boot_file(directory / "Port_851.app", pair.app);

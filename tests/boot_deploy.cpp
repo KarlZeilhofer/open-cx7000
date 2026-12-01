@@ -126,6 +126,11 @@ public:
     }
 
     void restart_and_wait_system() override { ++system_restarts; }
+    void restart_and_wait_ethercat() override
+    {
+        restart_and_wait_system();
+        if (master_missing) fail("EtherCAT master registration");
+    }
 
     BootSnapshot snapshot()
     {
@@ -153,7 +158,7 @@ public:
     unsigned reads{}, writes{}, renames{}, removes{}, restarts{}, run_checks{}, restart_failure{};
     unsigned system_restarts{};
     unsigned expected_stages{4};
-    bool corrupt_staging_read{}, cleanup_fails{};
+    bool corrupt_staging_read{}, cleanup_fails{}, master_missing{};
 };
 
 struct TemporaryDirectory {
@@ -544,6 +549,15 @@ void ads_bootstrap_tests()
                 "Previous controller boot files restored");
         check(failing.snapshot() == old_boot && failing.system_restarts == 1 && failing.stages() == 0,
               "Lost config rename response did not restore the old boot project");
+    }
+    {
+        Fake failing;
+        failing.expected_stages = 5;
+        failing.master_missing = true;
+        rejects([&] { install_master_seed_ads(failing, target, root.path / "missing-master", true); },
+                "EtherCAT master registration failure");
+        check(failing.snapshot() == old_boot && failing.system_restarts == 2 && failing.stages() == 0,
+              "Missing scan master did not restore the preceding boot files");
     }
 
     // Transport exercise with a source-generated application and a fabricated

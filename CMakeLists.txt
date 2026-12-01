@@ -176,6 +176,6 @@ install(FILES include/cx7000/output_frame.hpp include/cx7000/watchdog.hpp includ
 install(FILES examples/standalone/entry.cpp examples/standalone/output_receiver.cpp
     examples/standalone/output_receiver_memory.hpp examples/standalone/watchdog-reference.ld
     examples/standalone/sketch_runtime.cpp examples/standalone/sketch_module.ld examples/standalone/sketch_trampoline.S
-    examples/standalone/seed_plc.S examples/standalone/seed_plc.ld
+    examples/standalone/seed_plc.S examples/standalone/seed_plc.ld examples/standalone/seed_plc_task.cpp
     examples/standalone/native_services.cpp examples/standalone/native_retain.cpp examples/standalone/native_spi.cpp
     DESTINATION "${CMAKE_INSTALL_DATADIR}/open-cx7000/examples/standalone")

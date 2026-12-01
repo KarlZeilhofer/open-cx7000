@@ -1,5 +1,6 @@
 #include "cx7000/boot_seed_config.hpp"
 #include "cx7000/native_topology.hpp"
+#include "../src/boot_seed_plc_config.hpp"
 #include "../src/native_objects.hpp"
 
 #include <iostream>
@@ -24,12 +25,22 @@ void test_scan_config()
     const auto& master = with_type(project, 0x03020001);
     const auto startup = master.field(0x03021002);
     const auto schedule = master.field(0x03021003);
+    const auto links = master.field(0x03021001);
     require(hex(startup.first(6)) == "c00002070201" && word(startup, 6, 2) == 65535
             && word(startup, 14, 2) == 0 && word(startup, 62, 2) == 0,
             "scan master address or startup command count is invalid");
     require(word(schedule, 34, 2) == 1 && word(schedule, 56, 1) == 7
             && word(schedule, 58) == 0x01300000, "scan project must only schedule an AL-status broadcast read");
+    require(word(schedule, 26, 2) == 0 && word(schedule, 28, 2) == 1
+            && word(schedule, 30, 2) == 1536, "incorrect scan frame buffer metadata");
+    require(word(links, 40) == 0 && word(links, 48) == 0x03040020
+            && word(links, 80) == 0x02000000, "incorrect master process-image and runtime bindings");
     require(word(master.field(0x03008005), 10, 2) == 1, "scan registry must only have the virtual coupler");
+    const auto& verifier = with_type(project, 0x03010062);
+    const auto& adapter = with_type(project, 0x03010023);
+    require(verifier.id == 0 && word(verifier.bytes, 180) == 0x5c && word(adapter.bytes, 180) == 0x1b8,
+            "incorrect CCAT parameter extents");
+    require(!master.fields.contains(0x03021004), "scan master must not reference a SyncUnit");
     bool has_start = false;
     for (auto* command = project.commands->FirstChildElement("InitCmd"); command;
          command = command->NextSiblingElement("InitCmd")) {
@@ -41,7 +52,7 @@ void test_scan_config()
     }
     require(has_start, "missing scan master initialization command");
     for (const auto& object : project.objects) {
-        require(object.type != 0x08500001 && object.type != 0x01020060
+        require(object.type != 0x08500001 && object.type != 0x01020060 && object.type != 0x03020004
                 && object.field(0x03022002).empty(), "unexpected PLC, link or slave in scan project");
     }
 }
@@ -50,6 +61,10 @@ void test_compile_seed()
 {
     const auto xml = build_master_compile_seed("192.0.2.7.1.1");
     Project seed(xml);
+    const auto& sync_unit = with_type(seed, 0x03020004);
+    require(word(sync_unit.bytes, 24) == 4
+            && text(seed.nodes.at(sync_unit.id), "key") == R"(Init10\IO: Create TComObj PREOP)",
+            "SyncUnit must be created during PREOP with SAFEOP state");
     require(word(with_type(seed, 0x03020001).field(0x03021002), 14, 2) == 1,
             "compilation scaffold requires a placeholder terminal");
 
@@ -85,6 +100,38 @@ void test_compile_seed()
             "generated EtherCAT terminal does not match the scan");
 }
 
+void test_plc_symbols()
+{
+    constexpr auto target = "192.0.2.7.1.1";
+    Project project(add_seed_plc_configuration(build_master_compile_seed(target), target));
+    const tinyxml2::XMLElement* download = nullptr;
+    bool initialization_started = false;
+    for (auto* command = project.commands->FirstChildElement("InitCmd"); command;
+         command = command->NextSiblingElement("InitCmd")) {
+        if (text(command, "key").starts_with("Init41")) initialization_started = true;
+        if (text(command, "port") != "851" || text(command, "iGrp") != "61468") continue;
+        require(!download && !initialization_started && text(command, "key") == R"(Init28\IO: Download Symbols)"
+                && text(command, "iOffs") == "0", "incorrect PLC symbol download order or destination");
+        download = command;
+    }
+    require(download, "missing generated PLC symbols");
+    const auto data = unhex(text(download, "data"));
+    require(word(data, 0, 2) == 4 && word(data, 2, 2) == 64 && word(data, 4) == 1
+            && word(data, 8) == data.size() - 64 && word(data, 12) == 0 && word(data, 16) == 0
+            && word(data, 20) == 0 && word(data, 24) == 65001 && word(data, 32) == 0 && word(data, 36) == 0,
+            "incorrect generated PLC symbol table header");
+    require(hex(part(data, 48, 16)) == "7660080d10ad55a2702ccd5b3ee865b6",
+            "incorrect generated PLC symbol table checksum");
+    const auto symbol = part(data, 64, data.size() - 64);
+    require(word(symbol, 0) == symbol.size() && word(symbol, 4) == 0x4040 && word(symbol, 8) == 0xa0004
+            && word(symbol, 12) == 4 && word(symbol, 16) == 19 && word(symbol, 20) == 0x20,
+            "incorrect status version symbol type or address");
+    const std::string labels(symbol.begin() + 30, symbol.end());
+    require(word(symbol, 24, 2) == 24 && word(symbol, 26, 2) == 5 && word(symbol, 28, 2) == 0
+            && labels.starts_with(std::string_view("OpenCX7000.StatusVersion\0UDINT\0\0", 32)),
+            "incorrect status version symbol name or type");
+}
+
 }
 
 int main()
@@ -92,6 +139,7 @@ int main()
     try {
         test_scan_config();
         test_compile_seed();
+        test_plc_symbols();
         for (const auto* invalid : {"", "0.0.0.0.1.1", "192.0.2.7.2.1", "192.0.2.256.1.1", "192.0.2.7.1.1."}) {
             bool rejected = false;
             try { build_master_seed_config(invalid); }

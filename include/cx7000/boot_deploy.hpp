@@ -28,6 +28,7 @@ public:
     virtual void require_run() = 0;
     virtual void restart_and_wait_run() = 0;
     virtual void restart_and_wait_system() { restart_and_wait_run(); }
+    virtual void restart_and_wait_ethercat() { restart_and_wait_system(); }
 };
 
 struct BootSnapshot {

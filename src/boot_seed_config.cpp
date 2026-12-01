@@ -4,6 +4,8 @@
 
 #include <array>
 #include <initializer_list>
+#include <span>
+#include <vector>
 
 namespace cx7000 {
 namespace {
@@ -70,7 +72,8 @@ Bytes words(std::initializer_list<std::uint32_t> values)
 }
 
 Bytes object_record(std::uint32_t clsid, std::uint32_t id, std::uint32_t owner, std::uint32_t state,
-                    std::string_view name, std::initializer_list<Parameter> parameters)
+                    std::string_view name, std::span<const Parameter> parameters,
+                    std::uint32_t parameter_extent)
 {
     require(name.size() < 128, "invalid TcCOM object name");
     Bytes result(192);
@@ -90,7 +93,8 @@ Bytes object_record(std::uint32_t clsid, std::uint32_t id, std::uint32_t owner, 
         result.resize((result.size() + 3) & ~std::size_t{3});
     }
     patch(result, 176, result.size() - 180);
-    patch(result, 180, result.size() - 192);
+    // The CCAT verifier and adapter declare a larger extent than their serialized parameters.
+    patch(result, 180, parameter_extent ? parameter_extent : result.size() - 192);
     return result;
 }
 
@@ -117,8 +121,7 @@ Bytes initial_schedule(bool placeholder)
     patch(frame, 16, eth_header_size, 2);
     patch(frame, 18, frame_size, 2);
     patch(frame, 20, scan_period_ns / 100);
-    patch(frame, 26, 2, 2);
-    patch(frame, 28, frame_slot, 2);
+    patch(frame, 28, 1, 2);
     patch(frame, 30, frame_slot, 2);
     patch(frame, 34, count, 2);
     patch(frame, 38, 7, 2); // Minimum Ethernet frame, preamble and gap timing.
@@ -290,12 +293,14 @@ public:
     }
 
     void create(std::uint32_t clsid, std::uint32_t id, std::uint32_t owner, unsigned state,
-                std::string_view name, std::initializer_list<Parameter> parameters)
+                std::string_view name, const std::vector<Parameter>& parameters,
+                std::uint32_t parameter_extent = 0)
     {
+        // The SyncUnit is created during PREOP with SAFEOP as its object state.
         const auto* key = id == 0 ? R"(Init1\IO: Create TComObj PREOP)"
-            : state == 2 ? R"(Init10\IO: Create TComObj PREOP)"
+            : (state == 2 || clsid == sync_class) ? R"(Init10\IO: Create TComObj PREOP)"
             : state == 4 ? R"(Init11\IO: Create TComObj SAFEOP)" : R"(Init14\IO: Create TComObj OP)";
-        command(key, 10, 3, 0, object_record(clsid, id, owner, state, name, parameters));
+        command(key, 10, 3, 0, object_record(clsid, id, owner, state, name, parameters, parameter_extent));
     }
 
     std::string xml()
@@ -323,7 +328,7 @@ std::string build_seed(std::string_view target_ams, bool placeholder)
     project.create(dpram_class, 0, 0, 2, "CX7000 E-Bus verifier", {
         {0x03010062, words({0x20000008, 8})},
         {0x03018063, words({8, 0, dpram_base, 2, 0x88a4, 0x54414343})},
-    });
+    }, 0x5c);
     project.command(R"(Init4\RTime: Start Interrupt)", 200, 1, 37,
                     words({0, 80, 10'000, 0, 0, 1, 0, 0}));
     project.create(dpram_class, dpram, master, 2, "CX7000 E-Bus DPRAM",
@@ -340,40 +345,49 @@ std::string build_seed(std::string_view target_ams, bool placeholder)
     patch(adapter_settings, 0x5c, 0xffffffffU);
     project.create(adapter_class, adapter, master, 2, "CX7000 E-Bus adapter", {
         {0x03010050, words({dpram})}, {0x03010051, words({dpram_length})}, {0x03010034, adapter_settings},
-    });
+    }, 0x1b8);
 
-    Bytes links(84), units(12), diagnostics(20);
+    Bytes links(84), diagnostics(20);
     patch(links, 0, adapter);
     patch(links, 8, io_idle_task);
     patch(links, 12, info_image);
     patch(links, 16, scan_task);
-    patch(links, 40, process_image);
-    patch(links, 80, 2);
-    patch(units, 2, 1, 2);
-    std::copy(address.begin(), address.end(), units.begin() + 4);
-    patch(units, 10, placeholder, 2);
-    if (placeholder) append(units, 1, 2);
-    append(units, sync_unit);
-    append(units, 0, 2);
-    append(units, placeholder, 2);
+    patch(links, 48, process_image);
+    patch(links, 80, rt_core);
     patch(diagnostics, 0, 1);
     patch(diagnostics, 4, 16);
     patch(diagnostics, 12, 1, 2);
     patch(diagnostics, 14, placeholder, 2);
-    project.create(master_class, master, 0, 2, master_name, {
+    std::vector<Parameter> master_parameters{
         {0x03021001, links}, {0x03021002, master_settings(address, placeholder)}, {0x03000004, {1, 0}},
-        {0x03021003, initial_schedule(placeholder)}, {0x03021004, units}, {0x03021006, diagnostics},
-        {0x03008005, device_registry(address, placeholder)},
-    });
+        {0x03021003, initial_schedule(placeholder)},
+    };
+    if (placeholder) {
+        Bytes units(12);
+        patch(units, 2, 1, 2);
+        std::copy(address.begin(), address.end(), units.begin() + 4);
+        patch(units, 10, 1, 2);
+        append(units, 1, 2);
+        append(units, sync_unit);
+        append(units, 0, 2);
+        append(units, 1, 2);
+        master_parameters.push_back({0x03021004, std::move(units)});
+    }
+    master_parameters.push_back({0x03021006, std::move(diagnostics)});
+    master_parameters.push_back({0x03008005, device_registry(address, placeholder)});
+    project.create(master_class, master, 0, 2, master_name, master_parameters);
     const unsigned diagnostic_size = first_diagnostic + (placeholder ? 2U : 0U);
-    project.create(sync_class, sync_unit, master, 4, "Open CX7000 scan SyncUnit", {
-        {0x03022001, words({master})}, {0x03023201, words({process_image})}, {0x0302b20e, words({scan_task})},
-        {0x03023202, words({info_image})}, {0x03023203, placeholder ? words({placeholder_slave, 0}) : Bytes{}},
-        {0x03023204, placeholder ? words({first_wkc}) : Bytes{}},
-        {0x03023205, placeholder ? words({first_diagnostic}) : Bytes{}},
-        {0x03023206, words({0x2fb0})}, {0x03023207, words({diagnostic_size})}, {0x0302b209, words({0})},
-        {0x0302b20f, {'<','d','e','f','a','u','l','t','>',0}},
-    });
+    // The CX7000 runtime rejects a SyncUnit with zero members on entry to SAFEOP.
+    // The scan only needs acyclic master requests and does not create a SyncUnit.
+    if (placeholder) {
+        project.create(sync_class, sync_unit, master, 4, "Open CX7000 SyncUnit", {
+            {0x03022001, words({master})}, {0x03023201, words({process_image})}, {0x0302b20e, words({scan_task})},
+            {0x03023202, words({info_image})}, {0x03023203, words({placeholder_slave, 0})},
+            {0x03023204, words({first_wkc})}, {0x03023205, words({first_diagnostic})},
+            {0x03023206, words({0x2fb0})}, {0x03023207, words({diagnostic_size})}, {0x0302b209, words({0})},
+            {0x0302b20f, {'<','d','e','f','a','u','l','t','>',0}},
+        });
+    }
     project.create(task_class, io_idle_task, rt_core, 2, "I/O Idle Task", {
         {0x01000001, task_metadata("I/O Idle Task", 0x154)}, {0x02001001, words({1000000})},
         {0x02001002, words({11})}, {0x02001007, words({1})},
@@ -390,7 +404,7 @@ std::string build_seed(std::string_view target_ams, bool placeholder)
         {0x03000026, words({diagnostic_size + 8, 0, 10, 0, 0x03000000, frame_slot, frame_slot, 0})},
         {0x03000002, words({0x02000000})}, {0x03000022, words({master})},
     });
-    project.command(R"(Init12\IO: Set State TComObj SAFEOP)", 10, 256, 0, words({sync_unit, 4, 0}));
+    if (placeholder) project.command(R"(Init12\IO: Set State TComObj SAFEOP)", 10, 256, 0, words({sync_unit, 4, 0}));
     project.command(R"(Init12\IO: Set State TComObj SAFEOP)", 10, 260, 1, words({master, io_idle_task, scan_task}), {}, 10000);
     if (placeholder) {
         project.create(slave_class, placeholder_slave, master, 8, placeholder_name, {
@@ -398,9 +412,10 @@ std::string build_seed(std::string_view target_ams, bool placeholder)
         });
     }
     project.command(R"(Init15\IO: Set State TComObj PREOP OP)", 10, 259, 0, words({dpram, adapter}));
-    for (auto object : {process_image, info_image, sync_unit}) {
+    for (auto object : {process_image, info_image}) {
         project.command(R"(Init16\IO: Set State TComObj SAFEOP OP)", 10, 256, 0, words({object, 8, 0}));
     }
+    if (placeholder) project.command(R"(Init16\IO: Set State TComObj SAFEOP OP)", 10, 256, 0, words({sync_unit, 8, 0}));
     project.command(R"(Init16\IO: Set State TComObj SAFEOP OP)", 10, 259, 0, words({master}), {}, 10000);
     project.command(R"(Init41\IO: Send EtherCAT Init Commands)", master_port, 3, 8, {}, address_string(address), -2147473628);
     project.command(R"(Init16\IO: Set State TComObj SAFEOP OP)", 10, 512, 0, {}, {}, 0, true);

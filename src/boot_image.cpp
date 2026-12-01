@@ -49,6 +49,12 @@ BootPair read_local_boot_pair(const fs::path& directory)
 }
 
 namespace {
+constexpr std::uint32_t seed_header_id = 0x4f435837;
+constexpr std::uint32_t reference_data_area = 0x013f0000;
+constexpr std::uint32_t volatile_data_area = 0x011f0000;
+constexpr std::uint32_t native_area_capacity = 0x100000;
+constexpr std::uint32_t area_alignment = 0x1000;
+
 std::uint32_t le(Span bytes, unsigned size)
 {
     if (bytes.size() < size) throw std::runtime_error("Truncated native record");
@@ -232,13 +238,19 @@ NativeImage inspect_container(Span app)
         || word(app, 0x88) != app.size() - 0x90) throw std::runtime_error("Unsupported native download envelope");
     const auto metadata = native_record(app, 0x9c);
     const auto table = native_record(app, 0xe4);
+    const auto code_capacity = word(app, 0xd4);
+    const bool generated = word(app, 0x18) == seed_header_id;
+    const auto data_area = word(app, 0xd0);
     if (metadata.tag != 1 || metadata.data != 0xa0 || metadata.end != 0xe4 || word(app, 0xa0) != 0x00010002
-        || word(app, 0xcc) != 0x100000 || word(app, 0xd0) != 0x013f0000
-        || word(app, 0xd4) != 0x100000 || word(app, 0xd8) != 0x00400001
+        || word(app, 0xcc) != native_area_capacity
+        || (data_area != reference_data_area && (!generated || data_area != volatile_data_area))
+        || !code_capacity || code_capacity > native_area_capacity || code_capacity % area_alignment
+        || (!generated && code_capacity != native_area_capacity) || word(app, 0xd8) != 0x00400001
         || word(app, 0xdc) || word(app, 0xe0) || table.tag != 0x82 || table.data != 0xec) {
         throw std::runtime_error("Unsupported native memory reservation");
     }
     NativeImage image{table, {}, {}};
+    const std::array capacities{native_area_capacity, code_capacity};
     std::size_t cursor = table.data;
     std::array<std::vector<std::pair<std::uint32_t, std::uint32_t>>, 2> intervals;
     while (cursor < table.end) {
@@ -251,7 +263,8 @@ NativeImage inspect_container(Span app)
         }
         const auto area = le(app.subspan(location.data), 2), address = word(app, location.data + 2);
         const auto size = word(app, content.data);
-        if (area > 1 || !size || size != content.end - content.data - 4 || address > 0x100000 || size > 0x100000 - address) {
+        if (area >= capacities.size() || !size || size != content.end - content.data - 4
+            || address > capacities[area] || size > capacities[area] - address) {
             throw std::runtime_error("Native memory block exceeds its reserved area");
         }
         MemoryBlock block{outer, area, address, content.data + 4, size};
@@ -561,14 +574,15 @@ BootPair pack_boot_module(BootPair reference, Span trampoline, Span module)
 }
 
 namespace {
-constexpr std::uint32_t seed_header_id = 0x4f435837;
 constexpr std::uint32_t seed_initialize = 0x08;
 constexpr std::uint32_t seed_relocate = 0x40;
 constexpr std::uint32_t seed_cycle = 0x80;
 constexpr std::uint32_t seed_resident = 0x5e6a4;
 constexpr std::uint32_t seed_clock_slot = 0x5efdc;
+constexpr std::uint32_t seed_object_server_slot = 0x5f14c;
 constexpr std::uint32_t seed_main_slot = 0x5f148;
 constexpr std::uint32_t seed_pou_descriptor = 0x5f39c;
+constexpr std::uint32_t seed_resident_end = 0x5f900; // Includes the native task object at 0x5f800.
 
 Bytes words(std::initializer_list<std::uint32_t> values)
 {
@@ -595,23 +609,32 @@ Bytes seed_prefix()
     return file;
 }
 
-Bytes seed_imports()
+void add_seed_import(Bytes& imports, std::string_view name, std::uint32_t address,
+                     std::uint32_t hash, std::uint32_t ordinal, std::uint32_t version)
 {
-    // The existing sketch runtime uses the PLC's millisecond clock calling
-    // convention. Describe only this import, resolved by the loaded runtime.
-    constexpr std::array<std::uint8_t, 12> name{'G', 'E', 'T', '_', '_', 'T', 'I', 'M', 'E'};
     Bytes symbol{0, 0};  // Native data area.
-    append(symbol, words({seed_clock_slot, 0}));
-    append(symbol, name);
+    append(symbol, words({address, 0}));
+    Bytes name_bytes(name.begin(), name.end());
+    name_bytes.push_back(0);
+    auto stored_name = name_bytes;
+    stored_name.resize((stored_name.size() + 3) & ~std::size_t{3});
+    append(symbol, stored_name);
 
     Bytes target{0, 0};
-    append(target, words({seed_clock_slot, 0x296e9c47, 0, 0}));  // GET__TIME symbol hash.
+    append(target, words({address, hash, ordinal, version}));
     auto binding = native_record_bytes(0x01, target);
-    append_section(binding, 0x02, Span(name).first(10), 1);
+    append_section(binding, 0x02, name_bytes, 1);
 
-    auto result = native_record_bytes(0x50, symbol);
-    append_section(result, 0x80, binding, 2);
-    return result;
+    append_section(imports, 0x50, symbol, 1);
+    append_section(imports, 0x80, binding, 2);
+}
+
+Bytes seed_imports()
+{
+    Bytes imports;
+    add_seed_import(imports, "GET__TIME", seed_clock_slot, 0x296e9c47, 0x2c, 0);
+    add_seed_import(imports, "FW_OBJMGR_GETOBJECTSERVER", seed_object_server_slot, 0x70c5c91a, 0x81, 0x03040700);
+    return imports;
 }
 
 Bytes seed_resident_data()
@@ -621,16 +644,16 @@ Bytes seed_resident_data()
     auto pou = words({0, 0x03051700, 0x00020001, 5, process_image_control_address,
         seed_header_id, seed_application_id, 16, 1, seed_cycle, seed_main_slot, seed_header_id, 0});
     put_word(pou, 0, pou.size());
-    Bytes resident(0x5f71c - seed_resident, 0);
+    Bytes resident(seed_resident_end - seed_resident, 0);
     std::copy(pou.begin(), pou.end(), resident.begin() + (seed_pou_descriptor - seed_resident));
     return resident;
 }
 
-BootPair seed_image(Span glue)
+BootPair seed_image(Span glue, std::uint32_t code_capacity)
 {
     auto app = seed_prefix();
-    const auto metadata = words({0x00010002, 2, 1, seed_header_id, 0, 0, 0,
-        seed_application_id, 0, 0, 0, 0x100000, 0x013f0000, 0x100000, 0x00400001, 0, 0});
+    const auto metadata = words({0x00010002, 2, 2, seed_header_id, 0, 0, 0,
+        seed_application_id, 0, 0, 0, native_area_capacity, volatile_data_area, code_capacity, 0x00400001, 0, 0});
     append_section(app, 1, metadata, 3);
     auto memory = native_memory(1, 0, glue);
     append(memory, native_memory(0, seed_resident, seed_resident_data()));
@@ -668,10 +691,14 @@ bool boot_is_seed_application(const BootPair& pair)
 
 BootPair build_seed_application(Span glue, Span module)
 {
-    if (glue.size() != 0xc4 || word(glue, 0xc0) != 0) throw std::runtime_error("Invalid seed PLC glue layout");
+    if (glue.size() < 0xc4 || glue.size() >= sketch_module_address || glue.size() % 4 || word(glue, 0xc0) != 0) {
+        throw std::runtime_error("Invalid seed PLC glue layout");
+    }
     const auto info = inspect_sketch_module(module);
     if (info.retain_bytes) throw std::runtime_error("Native retain is unavailable in generated PLC applications");
-    return attach_module(seed_image(glue), module);
+    const auto code_end = sketch_module_address + module.size();
+    const auto code_capacity = (code_end + area_alignment - 1) & ~(std::size_t{area_alignment} - 1);
+    return attach_module(seed_image(glue, static_cast<std::uint32_t>(code_capacity)), module);
 }
 
 bool boot_has_sketch_module(const BootPair& reference)
@@ -697,6 +724,24 @@ bool boot_requires_native_retain(const BootPair& reference)
 void verify_boot_replacement(const BootPair& current, const BootPair& candidate)
 {
     const auto old_pair = flattened(current), new_pair = flattened(candidate);
+    const bool generated = boot_is_seed_application(old_pair);
+    if (generated != boot_is_seed_application(new_pair)) {
+        throw std::runtime_error("Boot replacement changes the PLC application type");
+    }
+    if (generated) {
+        const auto old_image = inspect_application(old_pair);
+        const auto new_image = inspect_application(new_pair);
+        if (old_image.modules.empty() || new_image.modules.empty()) {
+            throw std::runtime_error("Generated PLC applications require a program module");
+        }
+        auto before = without_module(old_pair.app, old_image);
+        auto after = without_module(new_pair.app, new_image);
+        // Each code reservation has already been checked against its module.
+        put_word(before, 0xd4, 0);
+        put_word(after, 0xd4, 0);
+        if (before != after) throw std::runtime_error("Boot replacement changes the generated PLC runtime");
+        return;
+    }
     const auto old_main = reference_main(old_pair);
     const auto new_main = reference_main(new_pair);
     const auto offset = static_cast<std::size_t>(old_main.data() - old_pair.app.data());

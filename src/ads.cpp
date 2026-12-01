@@ -206,7 +206,7 @@ std::uint32_t read_sii(const AdsPort& port, const AmsAddr& master, unsigned posi
     return access(1, 0x0508, Bytes(4));
 }
 
-std::string net_id(const Bytes& bytes)
+std::string net_id(std::span<const std::uint8_t> bytes)
 {
     std::string text;
     for (auto byte : bytes) {
@@ -480,6 +480,19 @@ public:
 
     void restart_and_wait_run() override { restart(true); }
     void restart_and_wait_system() override { restart(false); }
+    void restart_and_wait_ethercat() override
+    {
+        restart_and_wait_system();
+        std::scoped_lock lock(ads_router_mutex);
+        connect_locked();
+        require_system_locked(true);
+        auto master = plc_.netId;
+        master.b[4] = 2;
+        const Device controller{address_, net_id(plc_.netId.b), {}};
+        if (read_master_id(controller, AdsPort()) != net_id(master.b)) {
+            throw std::runtime_error("The generated E-bus master did not register on the controller");
+        }
+    }
 
 private:
     void restart(bool require_plc)

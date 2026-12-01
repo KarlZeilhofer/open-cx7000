@@ -390,22 +390,36 @@ void generated_boot_tests()
 {
     using namespace cx7000;
     const BootBytes glue(0xc4, 0);
-    constexpr unsigned extra_bss = 160 * 1024;
-    constexpr auto extension = 244 + extra_bss;
-    auto receiver = test::retained_module(extra_bss);
-    put_word(receiver, extension + 72, 0);
-    put_word(receiver, extension + 112, 0);
-    put_word(receiver, extension + 52, 7);
-    for (unsigned at = 80; at <= 96; at += 4) put_word(receiver, extension + at, 0);
+    const auto without_retain = [](unsigned extra_bss) {
+        const auto extension = 244 + extra_bss;
+        auto module = test::retained_module(extra_bss);
+        put_word(module, extension + 72, 0);
+        put_word(module, extension + 112, 0);
+        put_word(module, extension + 52, 7);
+        for (unsigned at = 80; at <= 96; at += 4) put_word(module, extension + at, 0);
+        return module;
+    };
+    const auto receiver = without_retain(160 * 1024);
     const auto seeded = build_seed_application(glue, receiver);
     require(seeded.app.size() > 160 * 1024, "Generated application did not exercise native packet splitting");
     require(seeded.crc == crc(seeded.app), "Generated application CRC differs");
     require(boot_is_seed_application(seeded) && boot_has_sketch_module(seeded), "Generated boot identity or module missing");
     require(!boot_requires_native_retain(seeded), "Generated boot falsely requests retain");
     require(build_seed_application(glue, receiver) == seeded, "Generated boot is not deterministic");
+    const auto smaller = build_seed_application(glue, without_retain(0));
+    verify_boot_replacement(seeded, smaller);
+    verify_boot_replacement(smaller, seeded);
+    auto other_glue = glue;
+    other_glue[0] = 1;
+    const auto mismatched = build_seed_application(other_glue, receiver);
+    reject([&] { verify_boot_replacement(seeded, mismatched); }, "Boot replacement changes the generated PLC runtime");
     auto damaged = seeded;
     damaged.crc[4] ^= 1;
     reject([&] { (void)boot_has_sketch_module(damaged); }, "Companion CRC does not match the boot application");
+    auto short_code_area = seeded;
+    put_word(short_code_area.app, 0xd4, sketch_module_address);
+    short_code_area.crc = crc(short_code_area.app);
+    reject([&] { (void)boot_has_sketch_module(short_code_area); }, "Native memory block exceeds its reserved area");
     reject([&] { (void)build_seed_application({}, receiver); }, "Invalid seed PLC glue layout");
     reject([&] { (void)build_seed_application(glue, test::retained_module()); },
            "Native retain is unavailable in generated PLC applications");

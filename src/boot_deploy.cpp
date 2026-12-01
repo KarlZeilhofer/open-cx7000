@@ -408,10 +408,15 @@ OptionalBootFiles load_bootstrap_files(const fs::path& directory)
     return files;
 }
 
+enum class BootstrapStartup { system, ethercat, plc };
+
 void exchange_bootstrap_files(BootTransport& transport, const OptionalBootFiles& before, const OptionalBootFiles& after,
-                              const fs::path& local_backup, bool require_plc, const BootCheckpoint& checkpoint)
+                              const fs::path& local_backup, BootstrapStartup startup, const BootCheckpoint& checkpoint)
 {
-    if (before == after) return;
+    if (before == after) {
+        if (startup == BootstrapStartup::ethercat) transport.restart_and_wait_ethercat();
+        return;
+    }
     const auto token = "OpenCX-Commission-" + transaction_id();
     std::vector<std::string> staging_files;
     StagePaths proposed, original;
@@ -454,8 +459,11 @@ void exchange_bootstrap_files(BootTransport& transport, const OptionalBootFiles&
         check_boot_files(transport, after);
         if (checkpoint) checkpoint();
         phase = "Controller restart";
-        if (require_plc) transport.restart_and_wait_run();
-        else transport.restart_and_wait_system();
+        switch (startup) {
+        case BootstrapStartup::system: transport.restart_and_wait_system(); break;
+        case BootstrapStartup::ethercat: transport.restart_and_wait_ethercat(); break;
+        case BootstrapStartup::plc: transport.restart_and_wait_run(); break;
+        }
         check_boot_files(transport, after, true);
         if (checkpoint) checkpoint();
     } catch (const std::exception& failure) {
@@ -498,7 +506,7 @@ void install_master_seed_ads(BootTransport& transport, std::string_view target_a
     installed[configuration] = BootBytes(xml.begin(), xml.end());
     check_boot_files(transport, original);
     save_bootstrap_backup(backup, original, installed, target_ams);
-    exchange_bootstrap_files(transport, original, installed, backup, false, checkpoint);
+    exchange_bootstrap_files(transport, original, installed, backup, BootstrapStartup::ethercat, checkpoint);
 }
 
 void install_generated_boot_ads(BootTransport& transport, std::string_view target_ams, const BootSnapshot& candidate,
@@ -514,7 +522,7 @@ void install_generated_boot_ads(BootTransport& transport, std::string_view targe
     if (checkpoint) checkpoint();
     check_boot_files(transport, original);
     save_bootstrap_backup(backup, original, installed, target_ams);
-    exchange_bootstrap_files(transport, original, installed, backup, true, checkpoint);
+    exchange_bootstrap_files(transport, original, installed, backup, BootstrapStartup::plc, checkpoint);
 }
 
 void restore_bootstrap_ads(BootTransport& transport, std::string_view target_ams, const fs::path& backup,
@@ -533,6 +541,6 @@ void restore_bootstrap_ads(BootTransport& transport, std::string_view target_ams
             throw std::runtime_error(std::string("Controller boot file differs from the backup: ") + file_names[i]);
         }
     }
-    exchange_bootstrap_files(transport, current, original, backup, false, checkpoint);
+    exchange_bootstrap_files(transport, current, original, backup, BootstrapStartup::system, checkpoint);
 }
 }

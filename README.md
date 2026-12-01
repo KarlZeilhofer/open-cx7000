@@ -76,14 +76,24 @@ die Modbus-Byte-Reihenfolge. Acht-Bit-Werte liegen im unteren Byte.
 Schreibzugriffe müssen sämtliche Wörter des Zielwerts gemeinsam liefern.
 Die vollständige Zuordnung steht im JSON-Export.
 
-## Experimentelle Inbetriebnahme ohne TwinCAT-Bootreferenz
+## Inbetriebnahme ohne TwinCAT-Bootreferenz
 
 Dieser Weg erzeugt die Bootdateien unter Linux aus dem Quellcode und
 überträgt sie per ADS auf den CX7000. Voraussetzung ist die vorhandene
 Beckhoff-Runtime mit internem E-Bus und eine funktionierende ADS-Route.
-Der Start der erzeugten Dateien und der erste Scan sind am CX7000 noch
-zu bestätigen. Beide Sicherungsordner müssen neu sein und auf dem
-Linux-Rechner liegen.
+Am Labor-CX7000 wurden der physische Scan ohne PLC-Bootdateien und der
+Betrieb zweier vollständig unter Linux erzeugter Projekte geprüft. Das
+Modbus-TCP-Gateway las Eingänge, und ein eigenständiges C++-Programm
+lieferte fortlaufende Zyklen und Analogmesswerte. In beiden Projekten
+erreichten alle 14 Klemmen mit insgesamt 257 Kanälen den Zustand `OP`.
+Die Übertragung im Labor erfolgte mit einem Linux-ADS-Prüfwerkzeug.
+Bei den Labortests blieben alle Ausgänge auf null. Die reguläre
+Web-Upload-Funktion und weitere CX7000-Firmwarestände stehen noch für
+eigene Hardwaretests aus. Native NOVRAM-Persistenz ist in vollständig
+generierten PLC-Projekten derzeit nicht verfügbar.
+
+Beide Sicherungsordner für die folgenden Befehle müssen neu sein und
+auf dem Linux-Rechner liegen.
 
 1. Ermittle die IPv4-Adresse des Zielgeräts mit `open-cx7000 discover`.
    Richte bei Bedarf die ADS-Route mit `open-cx7000 route ZIEL_IPV4` ein.
@@ -96,7 +106,8 @@ Linux-Rechner liegen.
    Auf einem bereits projektierten Gerät bestätigt `--replace-project`
    den Austausch des laufenden Bootprojekts. Der Befehl sichert die
    bisherige Konfiguration und die PLC-Bootdateien, installiert das
-   Masterprojekt und startet den CX7000 neu.
+   Masterprojekt, startet TwinCAT neu und prüft die Anmeldung des
+   E-Bus-Masters über ADS.
 
 2. Lies den physischen Strang ein. Der Scan enthält die Positionen und
    genauen ESI-Identitäten in Reihenfolge.
@@ -106,20 +117,22 @@ Linux-Rechner liegen.
    ```
 
 3. Erzeuge und installiere anhand des Scans das I/O-SPS-Programm mit
-   Watchdog. Der Versuchsaufbau benötigt mindestens eine E-Bus-Klemme.
+   Watchdog. Diese Erstinstallation benötigt mindestens eine E-Bus-Klemme.
 
    ```sh
    open-cx7000 bootstrap-generated ZIEL_IPV4 scan.json PROJEKT_ORDNER SICHERUNG_VOR_SPS --esi ESI_ORDNER
    ```
 
    Der Befehl prüft die Klemmen vor der Installation erneut. Nach dem
-   Neustart verifiziert er PLC `RUN`, die Klemmen in `OP` und das
-   Ausgangsabbild mit Nullwerten. Bei einem Fehler versucht er, die
-   vorherigen Bootdateien wiederherzustellen. Die erfolgreiche Prüfung
-   gibt den Paketordner aus. Danach kannst du das Gateway aktivieren.
-   Mit `--sketch PROGRAMM.cpp` lässt sich stattdessen ein eigener
-   Sketch installieren, der beim Booten startet. Spiele dafür zuerst
-   die Sicherung vor der SPS zurück und wiederhole den Scan.
+   Neustart verifiziert er PLC `RUN` und die Klemmen in `OP`. Beim
+   Gateway prüft er das Ausgangsabbild auf Nullwerte. Mit
+   `--sketch PROGRAMM.cpp` installiert er einen eigenen Sketch, der
+   beim Booten startet, und prüft dessen fortlaufende Zyklen. Bei einem
+   Fehler versucht der Befehl, die vorherigen Bootdateien
+   wiederherzustellen. Nach erfolgreicher Prüfung gibt er den
+   Paketordner aus. Danach kannst du das Gateway aktivieren. Ein
+   installiertes Projekt mit derselben generierten PLC-Runtime lässt
+   sich über die WebUI neu kompilieren und hochladen.
 
 Solange ADS erreichbar ist, übernimmt `bootstrap-restore` die
 Wiederherstellung. Wenn beide Stufen installiert sind, spiele zuerst
